@@ -32,6 +32,15 @@ try:
 except ImportError:
     PyViCare = None
 
+    class PyViCareNotSupportedFeatureError(Exception):
+        pass
+
+    class PyViCareRateLimitError(Exception):
+        pass
+
+    class PyViCareInvalidDataError(Exception):
+        pass
+
 # Configure logging
 logger = logging.getLogger("vitoconnect-daemon")
 logging.basicConfig(
@@ -164,6 +173,7 @@ def get_config_file():
 
 CONFIG_FILE = get_config_file()
 TOKEN_FILE = LBPDATA / "token.save"
+QUOTA_FILE = LBPDATA / "quota.json"
 PID_FILE = Path("/run/shm") / f"{PLUGIN_NAME}.pid"
 STATS_FILE = Path("/run/shm") / f"{PLUGIN_NAME}_stats.json"
 
@@ -173,16 +183,70 @@ if not Path("/run/shm").exists():
 
 
 class QuotaTracker:
-    """Tracks Viessmann API calls within a rolling 24-hour window."""
+    """Tracks Viessmann API calls within a rolling 24-hour window with persistent storage."""
 
-    def __init__(self, limit=1450):
+    def __init__(self, limit=1450, storage_path: Path = None, save_interval: int = 300, save_every_n: int = 5):
         self.limit = limit
+        self.storage_path = storage_path
+        self.save_interval = save_interval
+        self.save_every_n = save_every_n
+        self._last_save = time.time()
+        self._unsaved_calls = 0
         self.call_timestamps = []
+        self.load()
+
+    def load(self):
+        """Load persisted API call timestamps and prune entries older than 24 hours."""
+        if not self.storage_path or not self.storage_path.exists():
+            return
+        try:
+            with open(self.storage_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                raw_ts = data.get("timestamps", [])
+            elif isinstance(data, list):
+                raw_ts = data
+            else:
+                raw_ts = []
+            self.call_timestamps = [
+                float(t) for t in raw_ts if isinstance(t, (int, float))
+            ]
+            self.prune()
+            if self.call_timestamps:
+                logger.info(f"Loaded {len(self.call_timestamps)} persisted API quota timestamps from {self.storage_path}")
+        except Exception as e:
+            logger.warning(f"Could not load quota history from {self.storage_path}: {e}")
+            self.call_timestamps = []
+
+    def save(self, force: bool = False):
+        """Atomically persist call timestamps to disk (throttled unless force=True)."""
+        if not self.storage_path:
+            return
+        self.prune()
+        now = time.time()
+        if not force and self._unsaved_calls < self.save_every_n and (now - self._last_save) < self.save_interval:
+            return
+        try:
+            self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.storage_path.with_suffix(".tmp")
+            payload = {
+                "timestamps": self.call_timestamps,
+                "updated": datetime.now().isoformat(),
+            }
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(str(tmp_path), str(self.storage_path))
+            self._unsaved_calls = 0
+            self._last_save = now
+        except Exception as e:
+            logger.warning(f"Could not save quota history to {self.storage_path}: {e}")
 
     def record_call(self):
         now = time.time()
         self.call_timestamps.append(now)
         self.prune()
+        self._unsaved_calls += 1
+        self.save(force=False)
 
     def prune(self):
         cutoff = time.time() - 86400  # 24 hours
@@ -207,16 +271,34 @@ class VitoconnectDaemon:
         self.devices = []
         self.mqtt_client = None
         self.running = False
-        self.quota = QuotaTracker()
+        self.quota = QuotaTracker(storage_path=QUOTA_FILE)
         self.last_published = {}
         self.last_heartbeat = 0
         self.force_poll = False
         self.base_topic = "vitoconnect"
-        self.poll_interval = 60
+        self.poll_interval = 120
         self.heartbeat_interval = 1800  # 30 min
         self.current_loglevel = None
         self.rate_limit_until = 0
+        self.consecutive_invalid_data = 0
 
+    def apply_poll_interval(self):
+        """Parse Cron.interval from self.config and apply clamped poll_interval (>= 60s)."""
+        interval_raw = self.config.get("Cron", {}).get("interval", "120")
+        try:
+            if isinstance(interval_raw, str):
+                s = interval_raw.strip().lower()
+                if s == "hourly":
+                    self.poll_interval = 900
+                elif "min" in s:
+                    mins = int(s.replace("min", ""))
+                    self.poll_interval = max(60, mins * 60)
+                else:
+                    self.poll_interval = max(60, int(s))
+            else:
+                self.poll_interval = max(60, int(interval_raw))
+        except Exception:
+            self.poll_interval = 120
 
     def load_config(self):
         if not self.config_path.exists():
@@ -225,8 +307,9 @@ class VitoconnectDaemon:
         try:
             with open(self.config_path, "r", encoding="utf-8") as f:
                 self.config = json.load(f)
+            self.apply_poll_interval()
             self.update_loglevel()
-            logger.info("Configuration loaded successfully")
+            logger.info(f"Configuration loaded successfully (polling interval: {self.poll_interval}s)")
             return True
         except Exception as e:
             logger.error(f"Error reading config: {e}")
@@ -1313,12 +1396,30 @@ class VitoconnectDaemon:
             except Exception as e:
                 logger.debug(f"Could not write live values file: {e}")
 
+            self.consecutive_invalid_data = 0
+
             # Write stats to RAM file for Web-UI
             self.update_stats_file()
 
         except PyViCareRateLimitError:
             logger.warning("Viessmann rate limit hit! Cooldown for 120s.")
             self.rate_limit_until = time.time() + 120
+        except PyViCareInvalidDataError as e:
+            self.consecutive_invalid_data += 1
+            logger.warning(
+                f"Viessmann API returned invalid/missing data ({self.consecutive_invalid_data}/5): {e}. Cooldown for 60s."
+            )
+            self.rate_limit_until = time.time() + 60
+            if self.consecutive_invalid_data >= 5:
+                logger.warning("Repeated invalid/missing data from Viessmann API. Resetting OAuth session/token for fresh re-authentication...")
+                if TOKEN_FILE.exists():
+                    try:
+                        TOKEN_FILE.unlink()
+                    except Exception:
+                        pass
+                self.vicare = None
+                self.devices = []
+                self.consecutive_invalid_data = 0
         except Exception as e:
             err_str = str(e)
             if "500" in err_str or "timeout" in err_str.lower():
@@ -1346,9 +1447,13 @@ class VitoconnectDaemon:
         self.running = True
         logger.info("Vitoconnect daemon started.")
 
-        # Write PID file
+        # Write PID file (skip if daemon.sh already wrote current PID)
         try:
-            PID_FILE.write_text(str(os.getpid()))
+            already_written = PID_FILE.exists() and PID_FILE.read_text().strip() == str(os.getpid())
+            if not already_written:
+                PID_FILE.write_text(str(os.getpid()))
+        except PermissionError as e:
+            logger.warning(f"Could not write PID file ({e}). Run 'chown loxberry:loxberry {PID_FILE}' as root to fix.")
         except Exception as e:
             logger.warning(f"Could not write PID file: {e}")
 
@@ -1359,16 +1464,6 @@ class VitoconnectDaemon:
         if not self.load_config():
             logger.warning(f"Configuration not found or empty at {self.config_path}. Waiting for user configuration...")
         else:
-            interval_raw = self.config.get("Cron", {}).get("interval", "60")
-            try:
-                if isinstance(interval_raw, str) and "min" in interval_raw:
-                    mins = int(interval_raw.replace("min", ""))
-                    self.poll_interval = max(60, mins * 60)
-                else:
-                    self.poll_interval = max(60, int(interval_raw))
-            except Exception:
-                self.poll_interval = 60
-
             logger.info(f"Polling interval set to {self.poll_interval}s")
             self.init_mqtt()
             if not self.init_vicare():
@@ -1461,6 +1556,7 @@ class VitoconnectDaemon:
             time.sleep(1)
 
         logger.info("Vitoconnect daemon terminating.")
+        self.quota.save(force=True)
         if self.mqtt_client:
             self.publish(f"{self.base_topic}/status", "offline", retain=True, force=True)
             self.mqtt_client.loop_stop()

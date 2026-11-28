@@ -60,5 +60,10 @@ echo "<INFO> Plugin Data folder is: $PDATA"
 echo "<INFO> Plugin Log folder (on RAMDISK!) is: $PLOG"
 echo "<INFO> Plugin CONFIG folder is: $PCONFIG"
 
+# Fix runtime & plugin file ownership so daemon running as loxberry can write PID/stats/quota
+chown loxberry:loxberry /run/shm/${PDIR}* /run/shm/Vitoconnect* 2>/dev/null
+chmod 664 /run/shm/${PDIR}.pid /run/shm/Vitoconnect.pid 2>/dev/null
+chown -R loxberry:loxberry "$PDATA" "$PCONFIG" "$PLOG" 2>/dev/null
+
 # Exit with Status 0
 exit 0

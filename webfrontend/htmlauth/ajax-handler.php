@@ -29,16 +29,34 @@ function run_manager($arg) {
 // 1. Save Configuration
 if ($action == "saveconfig") {
     $data = array();
-    foreach ($_POST as $key => $value) {
-        $data = generateNew($data, explode("_", $key), 0, $value);
+    if (file_exists(CONFIGFILE)) {
+        $existing = json_decode(file_get_contents(CONFIGFILE), true);
+        if (is_array($existing)) {
+            $data = $existing;
+        }
     }
 
-    // Explicitly handle checkboxes so they are stored as booleans (true/false)
-    if (!isset($data["MQTT"])) {
-        $data["MQTT"] = array();
-    }
-    $data["MQTT"]["enabled"] = isset($_POST["MQTT_enabled"]) && in_array(strtolower($_POST["MQTT_enabled"]), ["on", "1", "true", "yes"]);
-    $data["MQTT"]["use_gateway"] = isset($_POST["MQTT_use_gateway"]) && in_array(strtolower($_POST["MQTT_use_gateway"]), ["on", "1", "true", "yes"]);
+    $data["user"] = isset($_POST["user"]) ? trim($_POST["user"]) : "";
+    $data["pass"] = isset($_POST["pass"]) ? (string)$_POST["pass"] : "";
+    $data["apikey"] = isset($_POST["apikey"]) ? trim($_POST["apikey"]) : "";
+
+    $data["Cron"] = [
+        "interval" => isset($_POST["Cron_interval"]) && trim($_POST["Cron_interval"]) !== "" ? trim($_POST["Cron_interval"]) : "120"
+    ];
+
+    $is_on = function($val) {
+        return in_array(strtolower(trim((string)$val)), ["on", "1", "true", "yes"], true);
+    };
+
+    $data["MQTT"] = [
+        "enabled" => isset($_POST["MQTT_enabled"]) && $is_on($_POST["MQTT_enabled"]),
+        "topic" => isset($_POST["MQTT_topic"]) && trim($_POST["MQTT_topic"]) !== "" ? trim($_POST["MQTT_topic"]) : "vitoconnect",
+        "include_device_topic" => isset($_POST["MQTT_include_device_topic"]) && $is_on($_POST["MQTT_include_device_topic"]),
+        "use_gateway" => isset($_POST["MQTT_use_gateway"]) && $is_on($_POST["MQTT_use_gateway"]),
+        "host" => isset($_POST["MQTT_host"]) ? trim($_POST["MQTT_host"]) : "",
+        "user" => isset($_POST["MQTT_user"]) ? trim($_POST["MQTT_user"]) : "",
+        "pass" => isset($_POST["MQTT_pass"]) ? (string)$_POST["MQTT_pass"] : "",
+    ];
 
     $jsonstr = json_encode($data, JSON_PRETTY_PRINT);
     if ($jsonstr) {

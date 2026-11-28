@@ -3,6 +3,34 @@
 require_once "loxberry_web.php";
 require_once "defines.php";
 
+$cfg_data = [];
+if (file_exists(CONFIGFILE)) {
+	$raw_cfg = file_get_contents(CONFIGFILE);
+	$decoded = json_decode($raw_cfg, true);
+	if (is_array($decoded)) {
+		$cfg_data = $decoded;
+	}
+}
+
+$legacy_interval_map = [
+	"01min" => "60",
+	"1min" => "60",
+	"03min" => "180",
+	"3min" => "180",
+	"05min" => "300",
+	"5min" => "300",
+	"10min" => "600",
+	"15min" => "900",
+	"30min" => "900",
+	"hourly" => "900",
+];
+$raw_interval = isset($cfg_data["Cron"]["interval"]) ? trim((string)$cfg_data["Cron"]["interval"]) : "120";
+if (isset($legacy_interval_map[strtolower($raw_interval)])) {
+	$raw_interval = $legacy_interval_map[strtolower($raw_interval)];
+}
+$allowed_intervals = ["60", "120", "180", "300", "600", "900"];
+$saved_interval = in_array($raw_interval, $allowed_intervals, true) ? $raw_interval : "120";
+
 $navbar[1]['active'] = True;
 $navbar[2]['active'] = null;
 $navbar[3]['active'] = null;
@@ -191,12 +219,12 @@ LBWeb::lbheader($template_title, $helplink, $helptemplate, true);
 		<label class="lb-form-label" for="Cron.interval">Intervall</label>
 		<div class="lb-form-field">
 			<select class="lb-select" name="Cron.interval" id="Cron.interval">
-				<option value="60">60 Sekunden (~1.440 Calls / Tag)</option>
-				<option value="120" selected>120 Sekunden (~720 Calls / Tag - Empfohlen)</option>
-				<option value="180">3 Minuten (~480 Calls / Tag)</option>
-				<option value="300">5 Minuten (~288 Calls / Tag)</option>
-				<option value="600">10 Minuten (~144 Calls / Tag)</option>
-				<option value="900">15 Minuten (~96 Calls / Tag)</option>
+				<option value="60"<?php if ($saved_interval === "60") echo " selected"; ?>>60 Sekunden (~1.440 Calls / Tag)</option>
+				<option value="120"<?php if ($saved_interval === "120") echo " selected"; ?>>120 Sekunden (~720 Calls / Tag - Empfohlen)</option>
+				<option value="180"<?php if ($saved_interval === "180") echo " selected"; ?>>3 Minuten (~480 Calls / Tag)</option>
+				<option value="300"<?php if ($saved_interval === "300") echo " selected"; ?>>5 Minuten (~288 Calls / Tag)</option>
+				<option value="600"<?php if ($saved_interval === "600") echo " selected"; ?>>10 Minuten (~144 Calls / Tag)</option>
+				<option value="900"<?php if ($saved_interval === "900") echo " selected"; ?>>15 Minuten (~96 Calls / Tag)</option>
 			</select>
 		</div>
 	</div>
@@ -284,16 +312,11 @@ LBWeb::lbheader($template_title, $helplink, $helptemplate, true);
 	<button class="lb-btn lb-btn-primary" id="saveapply">Einstellungen speichern & anwenden</button>
 </div>
 
-<div id="jsonconfig" style="display:none">
+<script id="jsonconfig" type="application/json">
 <?php
-$configjson = file_get_contents(CONFIGFILE);
-if( !empty($configjson) or !empty( json_decode($configjson) ) ) {
-	echo $configjson;
-} else {
-	echo "{}";
-}
+echo empty($cfg_data) ? "{}" : json_encode($cfg_data, JSON_HEX_TAG | JSON_HEX_AMP);
 ?>
-</div>
+</script>
 
 </div><!-- /lb-content -->
 
@@ -303,16 +326,28 @@ LBWeb::lbfooter();
 
 <script>
 var config = {};
+var legacyIntervalMap = {
+	"01min": "60",
+	"1min": "60",
+	"03min": "180",
+	"3min": "180",
+	"05min": "300",
+	"5min": "300",
+	"10min": "600",
+	"15min": "900",
+	"30min": "900",
+	"hourly": "900"
+};
 
 $(document).ready(function() {
 	try {
-		config = JSON.parse($("#jsonconfig").text());
+		config = JSON.parse($("#jsonconfig").text()) || {};
 	} catch(e) {
 		config = {};
 	}
 	formFill();
 	viewhide();
-	checkPyViCareStatus();
+	checkPyViCareStatus(false);
 	checkStats();
 
 	$(".refreshdisplay").click(function(){ viewhide(); });
@@ -344,14 +379,38 @@ function isTrue(val) {
 	return false;
 }
 
+function refreshJqmCheckbox(el) {
+	try {
+		if ($.fn.checkboxradio && el.data("mobile-checkboxradio")) {
+			el.checkboxradio("refresh");
+		}
+	} catch (e) {}
+}
+
 function formFill() {
 	if (config.user) $("#user").val(config.user);
 	if (config.pass) $("#pass").val(config.pass);
 	if (config.apikey) $("#apikey").val(config.apikey);
 
-	if (config.Cron && config.Cron.interval) {
-		$("#Cron\\.interval").val(config.Cron.interval);
+	var intervalVal = "120";
+	if (config.Cron && config.Cron.interval !== undefined && config.Cron.interval !== null && String(config.Cron.interval).trim() !== "") {
+		intervalVal = String(config.Cron.interval).trim();
+		var lowerInt = intervalVal.toLowerCase();
+		if (legacyIntervalMap[lowerInt]) {
+			intervalVal = legacyIntervalMap[lowerInt];
+		}
 	}
+	var intSel = $("#Cron\\.interval");
+	if (intSel.find("option[value='" + intervalVal + "']").length > 0) {
+		intSel.val(intervalVal);
+	} else {
+		intSel.val("120");
+	}
+	try {
+		if ($.fn.selectmenu && intSel.data("mobile-selectmenu")) {
+			intSel.selectmenu("refresh", true);
+		}
+	} catch (e) {}
 
 	if (config.MQTT) {
 		var en = (typeof config.MQTT.enabled !== 'undefined') ? isTrue(config.MQTT.enabled) : true;
@@ -370,31 +429,48 @@ function formFill() {
 	} else {
 		$("#MQTT\\.enabled").prop('checked', true);
 		$("#MQTT\\.use_gateway").prop('checked', true);
+		$("#MQTT\\.include_device_topic").prop('checked', false);
 	}
+	refreshJqmCheckbox($("#MQTT\\.enabled"));
+	refreshJqmCheckbox($("#MQTT\\.use_gateway"));
+	refreshJqmCheckbox($("#MQTT\\.include_device_topic"));
 	viewhide();
 }
 
-function checkPyViCareStatus() {
+function checkPyViCareStatus(preserveMsg) {
 	$.getJSON("ajax-handler.php?action=pyvicare_status")
 	.done(function(data) {
 		$("#pyvicare-curr").text(data.installed_version || "Nicht installiert");
-		$("#pyvicare-pypi").text(data.latest_pypi_version || "Unbekannt");
+
+		if (data.python_too_old_for_latest && data.latest_pypi_version) {
+			var reqStr = data.latest_pypi_requires_python ? ("Python " + data.latest_pypi_requires_python) : "neueres Python";
+			$("#pyvicare-pypi").text(data.latest_pypi_version + " (benötigt " + reqStr + "; lokal: Python " + (data.python_version || "?") + ")");
+		} else {
+			$("#pyvicare-pypi").text(data.latest_pypi_version || "Unbekannt");
+		}
 
 		if (data.daemon_running) {
 			$("#daemon-status-badge").html('<span class="badge-ok">Aktiv & Läuft</span>');
-			$("#service-msg").html("");
+			if (!preserveMsg) {
+				$("#service-msg").html("");
+			}
 		} else {
 			$("#daemon-status-badge").html('<span class="badge-err">Gestoppt</span>');
-			$.getJSON("ajax-handler.php?action=get_daemon_diagnostics")
-			.done(function(diag) {
-				if (!diag.is_running && diag.reason_text) {
-					$("#service-msg").html("<span style='color:#c0392b;'>⚠️ <b>Hinweis:</b> " + escapeHtml(diag.reason_text) + "</span>");
-				}
-			});
+			if (!preserveMsg) {
+				$.getJSON("ajax-handler.php?action=get_daemon_diagnostics")
+				.done(function(diag) {
+					if (!diag.is_running && diag.reason_text) {
+						$("#service-msg").html("<span style='color:#c0392b;'>⚠️ <b>Hinweis:</b> " + escapeHtml(diag.reason_text) + "</span>");
+					}
+				});
+			}
 		}
 
 		if (data.update_available) {
-			$("#btn-pyvicare-update").addClass("lb-btn-primary").text("Update verfügbar: " + data.latest_pypi_version);
+			var targetVer = data.latest_compatible_version || data.latest_pypi_version;
+			$("#btn-pyvicare-update").addClass("lb-btn-primary").text("Update verfügbar: " + targetVer);
+		} else if (data.python_too_old_for_latest) {
+			$("#btn-pyvicare-update").removeClass("lb-btn-primary").text("Aktuell für Python " + (data.python_version || ""));
 		} else {
 			$("#btn-pyvicare-update").removeClass("lb-btn-primary").text("PyViCare ist aktuell");
 		}
@@ -424,7 +500,7 @@ function restartDaemon() {
 	$.getJSON("ajax-handler.php?action=daemon_control&cmd=restart")
 	.done(function(res) {
 		$("#service-msg").css("color", "green").text(res.message || "Dienst neugestartet.");
-		setTimeout(checkPyViCareStatus, 2000);
+		setTimeout(function() { checkPyViCareStatus(true); }, 2000);
 	})
 	.fail(function() {
 		$("#service-msg").css("color", "red").text("Fehler beim Neustart des Dienstes.");
@@ -438,12 +514,16 @@ function updatePyViCare() {
 	$.getJSON("ajax-handler.php?action=pyvicare_upgrade")
 	.done(function(res) {
 		if (res.success) {
-			$("#service-msg").css("color", "green").text("PyViCare erfolgreich auf Version " + res.version + " aktualisiert!");
+			if (res.updated === false) {
+				$("#service-msg").css("color", "#b45309").text(res.message || ("PyViCare " + res.version + " ist bereits aktuell."));
+			} else {
+				$("#service-msg").css("color", "green").text(res.message || ("PyViCare erfolgreich auf Version " + res.version + " aktualisiert!"));
+			}
 		} else {
 			$("#service-msg").css("color", "red").text("Upgrade fehlgeschlagen: " + (res.error || "Unbekannter Fehler"));
 		}
 		$("#btn-pyvicare-update").prop("disabled", false).removeClass("lb-disabled");
-		checkPyViCareStatus();
+		checkPyViCareStatus(true);
 	})
 	.fail(function() {
 		$("#service-msg").css("color", "red").text("Netzwerkfehler beim Aktualisieren.");
@@ -461,7 +541,7 @@ function saveapply() {
 		$("#savemessages").css("color", "green");
 		config = data;
 		formFill();
-		setTimeout(checkPyViCareStatus, 2000);
+		setTimeout(function() { checkPyViCareStatus(false); }, 2000);
 	})
 	.fail(function(error) {
 		$("#savemessages").html("Fehler beim Speichern: " + (error.responseJSON ? error.responseJSON.error : "Serverfehler"));

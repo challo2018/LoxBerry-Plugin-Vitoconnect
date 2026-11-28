@@ -24,6 +24,13 @@ if [ ! -d "/run/shm" ]; then
     PID_FILE="/tmp/${PLUGIN_NAME}.pid"
 fi
 
+fix_runtime_perms() {
+    if [ "$(id -u)" -eq 0 ]; then
+        chown loxberry:loxberry /run/shm/${PLUGIN_NAME}* 2>/dev/null
+        [ -f "$PID_FILE" ] && chmod 664 "$PID_FILE" 2>/dev/null
+    fi
+}
+
 start() {
     if [ -f "$PID_FILE" ]; then
         PID=$(cat "$PID_FILE")
@@ -31,7 +38,7 @@ start() {
             echo "$PLUGIN_NAME daemon is already running with PID $PID."
             return 0
         fi
-        rm -f "$PID_FILE"
+        rm -f "$PID_FILE" 2>/dev/null
     fi
 
     if [ ! -f "$DAEMON_SCRIPT" ]; then
@@ -65,18 +72,25 @@ start() {
 
     if [ "$CURRENT_USER" = "root" ]; then
         chown -R loxberry:loxberry "$(dirname "$LOG_FILE")" 2>/dev/null
+        fix_runtime_perms
         su - loxberry -c "nohup \"$VENV_PYTHON\" \"$DAEMON_SCRIPT\" >> \"$LOG_FILE\" 2>&1 &"
     else
         nohup "$VENV_PYTHON" "$DAEMON_SCRIPT" >> "$LOG_FILE" 2>&1 &
     fi
-    sleep 1
+
+    for i in 1 2 3 4 5 6 7 8; do
+        [ -f "$PID_FILE" ] && break
+        sleep 0.5
+    done
 
     if [ -f "$PID_FILE" ]; then
+        fix_runtime_perms
         echo "$PLUGIN_NAME started with PID $(cat "$PID_FILE")."
     else
         PID=$(pgrep -f "vitoconnect-daemon.py" | head -n 1)
         if [ -n "$PID" ]; then
             echo "$PID" > "$PID_FILE" 2>/dev/null
+            fix_runtime_perms
             echo "$PLUGIN_NAME started with PID $PID."
         else
             echo "<WARNING> Daemon started, but PID file not created yet."
@@ -91,7 +105,7 @@ stop() {
         kill -TERM "$PID" 2>/dev/null
         for i in {1..10}; do
             if ! kill -0 "$PID" 2>/dev/null; then
-                rm -f "$PID_FILE"
+                rm -f "$PID_FILE" 2>/dev/null
                 echo "$PLUGIN_NAME stopped."
                 return 0
             fi
@@ -99,7 +113,7 @@ stop() {
         done
         echo "Process did not stop gracefully. Killing..."
         kill -KILL "$PID" 2>/dev/null
-        rm -f "$PID_FILE"
+        rm -f "$PID_FILE" 2>/dev/null
     else
         echo "$PLUGIN_NAME daemon is not running (no PID file)."
         pkill -f "vitoconnect-daemon.py" 2>/dev/null
@@ -117,6 +131,7 @@ status() {
     PID=$(pgrep -f "vitoconnect-daemon.py" | head -n 1)
     if [ -n "$PID" ]; then
         echo "$PID" > "$PID_FILE" 2>/dev/null
+        fix_runtime_perms
         echo "$PLUGIN_NAME daemon is RUNNING (PID $PID)."
         return 0
     fi

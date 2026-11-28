@@ -26,6 +26,14 @@ if [ -d "/tmp/${ARGV1}_upgrade/config/$PDIR" ]; then
     cp -v -r /tmp/${ARGV1}_upgrade/config/$PDIR/* $LBHOMEDIR/config/plugins/$PDIR/ 2>/dev/null
 fi
 
+# Restore persistent plugin data (token, quota) if missing in target
+if [ -d "/tmp/${ARGV1}_upgrade/data" ]; then
+    echo "<INFO> Stelle persistente Plugin-Daten (Token, Quota) wieder her..."
+    mkdir -p "$PDATA"
+    [ -f "/tmp/${ARGV1}_upgrade/data/token.save" ] && [ ! -f "$PDATA/token.save" ] && cp -v "/tmp/${ARGV1}_upgrade/data/token.save" "$PDATA/"
+    [ -f "/tmp/${ARGV1}_upgrade/data/quota.json" ] && [ ! -f "$PDATA/quota.json" ] && cp -v "/tmp/${ARGV1}_upgrade/data/quota.json" "$PDATA/"
+fi
+
 # Remove old legacy cron jobs from v1.x (Vitoconnect now runs as daemon)
 echo "<INFO> Bereinige alte Cronjobs aus Version 1.x..."
 rm -f $LBHOMEDIR/system/cron/cron.*min/Vitoconnect 2>/dev/null
@@ -48,6 +56,12 @@ if [ -d "$PBIN" ]; then
 fi
 if [ -d "$PDAEMON" ]; then
     chmod +x "$PDAEMON"/* 2>/dev/null
+fi
+
+# Restart daemon if running or installed
+if [ -x "$PDAEMON/daemon.sh" ]; then
+    echo "<INFO> Starte Vitoconnect Daemon neu..."
+    "$PDAEMON/daemon.sh" restart 2>&1
 fi
 
 # Clean up temp folder

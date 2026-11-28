@@ -38,6 +38,11 @@ cp -v -r $ARGV5/config/plugins/$ARGV3/ /tmp/$ARGV1\_upgrade/config
 echo "<INFO> Backing up existing log files"
 cp -v -r $ARGV5/log/plugins/$ARGV3/ /tmp/$ARGV1\_upgrade/log
 
+echo "<INFO> Backing up persistent plugin data (token, quota)"
+mkdir -p /tmp/${ARGV1}_upgrade/data
+[ -f "$ARGV5/data/plugins/$ARGV3/token.save" ] && cp -v "$ARGV5/data/plugins/$ARGV3/token.save" /tmp/${ARGV1}_upgrade/data/
+[ -f "$ARGV5/data/plugins/$ARGV3/quota.json" ] && cp -v "$ARGV5/data/plugins/$ARGV3/quota.json" /tmp/${ARGV1}_upgrade/data/
+
 echo "<INFO> Backing up existing cron jobs"
 [ -f $ARGV5/system/cron/cron.01min/Vitoconnect ] && cp -v -r $ARGV5/system/cron/cron.01min/Vitoconnect /tmp/$ARGV1\_upgrade/cron/cron.01min/Vitoconnect
 [ -f $ARGV5/system/cron/cron.03min/Vitoconnect ] && cp -v -r $ARGV5/system/cron/cron.03min/Vitoconnect /tmp/$ARGV1\_upgrade/cron/cron.03min/Vitoconnect
