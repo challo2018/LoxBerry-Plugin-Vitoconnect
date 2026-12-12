@@ -258,6 +258,8 @@ LBWeb::lbfooter();
 
 <script>
 var autoRefreshTimer = null;
+var selectedCommandTopic = null;
+var lastCommandTopicsKey = null;
 
 $(document).ready(function() {
 	loadStats();
@@ -388,9 +390,7 @@ function updateCommandsUI(writableList) {
 	if (!writableList || writableList.length === 0) return;
 
 	var select = $("#test-target-select");
-	var currentSelected = select.val();
-	var selectHtml = "";
-
+	var currentSelected = selectedCommandTopic || select.val();
 	var cmdTable = $("#commands-table-body");
 	var cmdHtml = "";
 
@@ -401,6 +401,8 @@ function updateCommandsUI(writableList) {
 	cmdHtml += "<td>Löst einen sofortigen Abruf der Viessmann API aus</td>";
 	cmdHtml += "</tr>";
 
+	var deduped = [];
+	var seenTopics = {};
 	for (var i = 0; i < writableList.length; i++) {
 		var item = writableList[i];
 		var setTopic = item.set_topic;
@@ -410,10 +412,12 @@ function updateCommandsUI(writableList) {
 		if (setTopic.indexOf("serial") !== -1 || setTopic.indexOf("materialId") !== -1 || setTopic.indexOf("identification") !== -1) {
 			continue;
 		}
+		if (seenTopics[setTopic]) continue;
+		seenTopics[setTopic] = true;
 
 		var label = item.description || setTopic;
 		var allowed = item.allowed_values || "Zahl / Text";
-		
+
 		// Clean display of current value (truncate objects/JSON so dropdown doesn't blow up)
 		var currVal = "";
 		if (item.value !== undefined && item.value !== null) {
@@ -427,9 +431,12 @@ function updateCommandsUI(writableList) {
 			}
 		}
 
-		selectHtml += "<option value='" + escapeHtml(setTopic) + "' data-allowed='" + escapeHtml(allowed) + "'>";
-		selectHtml += escapeHtml(label) + currVal + " &rarr; " + escapeHtml(setTopic);
-		selectHtml += "</option>";
+		var optionText = label + currVal + " \u2192 " + setTopic;
+		deduped.push({
+			setTopic: setTopic,
+			allowed: allowed,
+			optionText: optionText
+		});
 
 		cmdHtml += "<tr>";
 		cmdHtml += "<td><span class='mono'>" + escapeHtml(setTopic) + "</span> <button class='lb-btn lb-btn-sm' style='margin-left: 6px; padding: 2px 8px; font-size: 80%;' onclick=\"copyTopic('" + escapeHtml(setTopic) + "')\">Kopieren</button></td>";
@@ -438,17 +445,66 @@ function updateCommandsUI(writableList) {
 		cmdHtml += "</tr>";
 	}
 
-	select.html(selectHtml);
-	if (currentSelected && select.find("option[value='" + currentSelected + "']").length > 0) {
-		select.val(currentSelected);
-	}
 	cmdTable.html(cmdHtml);
+	if (deduped.length === 0) return;
+
+	var topicsKey = deduped.map(function(x) { return x.setTopic; }).join("|");
+	if (topicsKey === lastCommandTopicsKey) {
+		var opts = select[0] ? select[0].options : [];
+		for (var j = 0; j < opts.length && j < deduped.length; j++) {
+			var optEl = opts[j];
+			var entry = deduped[j];
+			if (optEl.getAttribute("data-allowed") !== entry.allowed) {
+				optEl.setAttribute("data-allowed", entry.allowed);
+			}
+			if (optEl.text !== entry.optionText) {
+				optEl.text = entry.optionText;
+			}
+		}
+		updateValuePlaceholder();
+		return;
+	}
+
+	var selectHtml = "";
+	for (var k = 0; k < deduped.length; k++) {
+		var d = deduped[k];
+		selectHtml += "<option value='" + escapeHtml(d.setTopic) + "' data-allowed='" + escapeHtml(d.allowed) + "'>";
+		selectHtml += escapeHtml(d.optionText);
+		selectHtml += "</option>";
+	}
+
+	select.html(selectHtml);
+	lastCommandTopicsKey = topicsKey;
+
+	var found = false;
+	if (currentSelected && select[0]) {
+		var newOpts = select[0].options;
+		for (var m = 0; m < newOpts.length; m++) {
+			if (newOpts[m].value === currentSelected) {
+				found = true;
+				break;
+			}
+		}
+	}
+	if (found) {
+		select.val(currentSelected);
+		selectedCommandTopic = currentSelected;
+	} else {
+		selectedCommandTopic = select.val();
+	}
+
+	try {
+		if ($.fn.selectmenu && select.data("mobile-selectmenu")) {
+			select.selectmenu("refresh", true);
+		}
+	} catch (e) {}
 
 	// Update placeholder of value input with allowed values
 	updateValuePlaceholder();
 }
 
 $(document).on("change", "#test-target-select", function() {
+	selectedCommandTopic = $(this).val();
 	updateValuePlaceholder();
 });
 

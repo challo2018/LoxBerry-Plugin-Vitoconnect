@@ -690,7 +690,12 @@ class VitoconnectDaemon:
                 target_device = self.devices[0]
                 for d in self.devices:
                     circs = self.safe_prop(d, "circuits", None)
-                    if circs or hasattr(d, "setDomesticHotWaterTargetTemperature"):
+                    if (
+                        circs
+                        or hasattr(d, "setDomesticHotWaterTemperature")
+                        or hasattr(d, "activateOneTimeCharge")
+                        or hasattr(d, "setDomesticHotWaterTargetTemperature")
+                    ):
                         target_device = d
                         break
 
@@ -716,15 +721,15 @@ class VitoconnectDaemon:
                     if cmd in ["target_temperature", "normal_temperature", "normal"]:
                         temp = float(value)
                         logger.info(f"Setting Circuit {circuit_idx} normal temperature to {temp}°C")
-                        circuit.setNormalTargetTemperature(temp)
+                        self._set_circuit_program_temperature(device, circuit, circuit_idx, "normal", temp)
                     elif cmd in ["comfort_temperature", "comfort"]:
                         temp = float(value)
                         logger.info(f"Setting Circuit {circuit_idx} comfort temperature to {temp}°C")
-                        circuit.setComfortTargetTemperature(temp)
+                        self._set_circuit_program_temperature(device, circuit, circuit_idx, "comfort", temp)
                     elif cmd in ["reduced_temperature", "reduced"]:
                         temp = float(value)
                         logger.info(f"Setting Circuit {circuit_idx} reduced temperature to {temp}°C")
-                        circuit.setReducedTargetTemperature(temp)
+                        self._set_circuit_program_temperature(device, circuit, circuit_idx, "reduced", temp)
                     elif cmd in ["mode", "operating_mode"]:
                         logger.info(f"Setting Circuit {circuit_idx} mode to {value}")
                         circuit.setMode(value)
@@ -734,6 +739,7 @@ class VitoconnectDaemon:
 
             # DHW Commands (simple topics like dhw/target_temperature or dhw/temperature or dhw/one_time_charge)
             if not sub.startswith("features/") and "dhw" in sub and ("target_temperature" in sub or "temperature" in sub or "one_time_charge" in sub):
+                raw_cfg = getattr(device, "_raw_config", None)
                 if "target_temperature" in sub or "temperature" in sub:
                     temp = float(value)
                     logger.info(f"Setting DHW target temperature to {temp}°C")
@@ -743,7 +749,6 @@ class VitoconnectDaemon:
                         device.setDomesticHotWaterTargetTemperature(temp)
                     else:
                         # Fallback for HeatPump or devices where PyViCare lacks helper method
-                        raw_cfg = getattr(device, "_raw_config", None)
                         if raw_cfg and hasattr(raw_cfg, "service"):
                             raw_cfg.service.setProperty(raw_cfg.accessor, "heating.dhw.temperature.main", "setTargetTemperature", {"temperature": temp})
                     self.quota.record_call()
@@ -752,10 +757,24 @@ class VitoconnectDaemon:
                 elif "one_time_charge" in sub:
                     if value.lower() in ["1", "start", "true", "on"]:
                         logger.info("Activating DHW one-time charge")
-                        device.activateDomesticHotWaterOneTimeCharge()
+                        if hasattr(device, "activateOneTimeCharge"):
+                            device.activateOneTimeCharge()
+                        elif hasattr(device, "activateDomesticHotWaterOneTimeCharge"):
+                            device.activateDomesticHotWaterOneTimeCharge()
+                        elif raw_cfg and hasattr(raw_cfg, "service"):
+                            raw_cfg.service.setProperty(raw_cfg.accessor, "heating.dhw.oneTimeCharge", "activate", {})
+                        else:
+                            raise AttributeError(f"'{type(device).__name__}' object has no attribute 'activateOneTimeCharge'")
                     else:
                         logger.info("Deactivating DHW one-time charge")
-                        device.deactivateDomesticHotWaterOneTimeCharge()
+                        if hasattr(device, "deactivateOneTimeCharge"):
+                            device.deactivateOneTimeCharge()
+                        elif hasattr(device, "deactivateDomesticHotWaterOneTimeCharge"):
+                            device.deactivateDomesticHotWaterOneTimeCharge()
+                        elif raw_cfg and hasattr(raw_cfg, "service"):
+                            raw_cfg.service.setProperty(raw_cfg.accessor, "heating.dhw.oneTimeCharge", "deactivate", {})
+                        else:
+                            raise AttributeError(f"'{type(device).__name__}' object has no attribute 'deactivateOneTimeCharge'")
                     self.quota.record_call()
                     self.force_poll = True
                     return
@@ -767,7 +786,11 @@ class VitoconnectDaemon:
 
             if "features/" in sub or feat_sub.startswith("heating/") or feat_sub.startswith("ventilation/") or "schedule" in feat_sub or "curve" in feat_sub:
                 feat_parts = [p for p in feat_sub.split("/") if p]
-                action = feat_parts[-1] if len(feat_parts) > 1 and feat_parts[-1].startswith("set") else None
+                action = (
+                    feat_parts[-1]
+                    if len(feat_parts) > 1 and (feat_parts[-1].startswith("set") or feat_parts[-1] in ("activate", "deactivate"))
+                    else None
+                )
                 feat_name = ".".join(feat_parts[:-1]) if action else ".".join(feat_parts)
                 
                 # Check if payload is json or primitive
@@ -781,6 +804,8 @@ class VitoconnectDaemon:
                 if not action:
                     if "schedule" in feat_name:
                         action = "setSchedule"
+                    elif "operating.programs." in feat_name:
+                        action = "setTemperature"
                     elif "temperature" in feat_name or feat_name.endswith(".main") or feat_name.endswith(".top"):
                         action = "setTargetTemperature"
                     elif "mode" in feat_name:
@@ -792,6 +817,12 @@ class VitoconnectDaemon:
                 if action == "setSchedule":
                     if isinstance(payload_val, dict) and "newSchedule" not in payload_val:
                         payload_val = {"newSchedule": payload_val}
+                elif action == "setTemperature":
+                    if not isinstance(payload_val, dict):
+                        try:
+                            payload_val = {"targetTemperature": float(payload_val)}
+                        except ValueError:
+                            payload_val = {"targetTemperature": payload_val}
                 elif action == "setTargetTemperature":
                     if not isinstance(payload_val, dict):
                         try:
@@ -801,6 +832,9 @@ class VitoconnectDaemon:
                 elif action == "setMode":
                     if not isinstance(payload_val, dict):
                         payload_val = {"mode": str(payload_val)}
+                elif action in ("activate", "deactivate"):
+                    if not isinstance(payload_val, dict):
+                        payload_val = {}
 
                 raw_cfg = getattr(device, "_raw_config", None)
                 if raw_cfg and hasattr(raw_cfg, "service"):
@@ -816,6 +850,37 @@ class VitoconnectDaemon:
             self.rate_limit_until = time.time() + 120
         except Exception as e:
             logger.error(f"Error executing command '{subtopic}' with value '{value}': {e}", exc_info=True)
+
+    def _set_circuit_program_temperature(self, device, circuit, circuit_idx, program: str, temp: float):
+        """Set circuit operating program temperature across PyViCare versions and device types."""
+        cap = program.capitalize()
+        fn = getattr(circuit, f"set{cap}Temperature", None)
+        if callable(fn):
+            fn(temp)
+            return
+
+        fn = getattr(circuit, "setProgramTemperature", None)
+        if callable(fn):
+            fn(program, temp)
+            return
+
+        fn = getattr(circuit, f"set{cap}TargetTemperature", None)
+        if callable(fn):
+            fn(temp)
+            return
+
+        c_id = getattr(circuit, "circuit", circuit_idx)
+        raw_cfg = getattr(device, "_raw_config", None)
+        if raw_cfg and hasattr(raw_cfg, "service"):
+            raw_cfg.service.setProperty(
+                raw_cfg.accessor,
+                f"heating.circuits.{c_id}.operating.programs.{program}",
+                "setTemperature",
+                {"targetTemperature": temp},
+            )
+            return
+
+        raise AttributeError(f"Circuit {circuit_idx} does not support setting '{program}' temperature")
 
     def publish(self, topic: str, payload, retain=False, force=False):
         """Publish value to MQTT with Change-Detection. Only records last_published if publish succeeded."""
@@ -858,22 +923,46 @@ class VitoconnectDaemon:
             logger.debug(f"Feature lookup exception ({method_name or target}): {e}")
             return default
 
-    def get_property_constraints(self, entity, prop_name: str, cmd_name: str = "setTargetTemperature", param_name: str = "targetTemperature", default_range: str = "10 - 30 °C") -> str:
+    def get_property_constraints(
+        self,
+        entity,
+        prop_name: str,
+        cmd_name=("setTargetTemperature", "setTemperature"),
+        param_name=("targetTemperature", "temperature"),
+        default_range: str = "10 - 30 °C",
+    ) -> str:
         """Extract constraints (min/max range, step, unit, enum) dynamically from Viessmann API property schema."""
         try:
             prop = entity.getProperty(prop_name)
             if isinstance(prop, dict):
                 commands = prop.get("commands", {})
-                cmd_obj = commands.get(cmd_name, {})
-                params = cmd_obj.get("params", {})
-                param_spec = params.get(param_name, {})
-                constraints = param_spec.get("constraints", {})
-                if "min" in constraints and "max" in constraints:
-                    unit_str = f" {constraints.get('unit', '°C')}"
-                    step_str = f" (Schritt {constraints.get('stepping')})" if "stepping" in constraints else ""
-                    return f"{constraints['min']} - {constraints['max']}{unit_str}{step_str}"
-                elif "enum" in constraints:
-                    return ", ".join(str(e) for e in constraints["enum"])
+                if not isinstance(commands, dict):
+                    return default_range
+                cmd_candidates = (cmd_name,) if isinstance(cmd_name, str) else tuple(cmd_name)
+                param_candidates = (param_name,) if isinstance(param_name, str) else tuple(param_name)
+
+                ordered_cmds = [c for c in cmd_candidates if c in commands]
+                ordered_cmds.extend(c for c in commands if c not in ordered_cmds)
+
+                for c_key in ordered_cmds:
+                    cmd_obj = commands.get(c_key, {})
+                    params = cmd_obj.get("params", {}) if isinstance(cmd_obj, dict) else {}
+                    if not isinstance(params, dict):
+                        continue
+                    ordered_params = [p for p in param_candidates if p in params]
+                    ordered_params.extend(p for p in params if p not in ordered_params)
+
+                    for p_key in ordered_params:
+                        param_spec = params.get(p_key, {})
+                        constraints = param_spec.get("constraints", {}) if isinstance(param_spec, dict) else {}
+                        if not isinstance(constraints, dict):
+                            continue
+                        if "min" in constraints and "max" in constraints:
+                            unit_str = f" {constraints.get('unit', '°C')}"
+                            step_str = f" (Schritt {constraints.get('stepping')})" if "stepping" in constraints else ""
+                            return f"{constraints['min']} - {constraints['max']}{unit_str}{step_str}"
+                        elif "enum" in constraints:
+                            return ", ".join(str(e) for e in constraints["enum"])
         except Exception:
             pass
         return default_range
@@ -1062,13 +1151,17 @@ class VitoconnectDaemon:
                 if dhw_temp is not None:
                     record(f"{dev_prefix}/dhw/temperature", round(dhw_temp, 2), "°C", "Warmwassertemperatur (Speicher)")
 
-                dhw_target = self.safe_get(device, "getDomesticHotWaterTargetTemperature")
+                dhw_target = self.safe_get(device, "getDomesticHotWaterConfiguredTemperature")
+                if dhw_target is None:
+                    dhw_target = self.safe_get(device, "getDomesticHotWaterTargetTemperature")
+                if dhw_target is None:
+                    dhw_target = self.safe_get(device, "getDomesticHotWaterDesiredTemperature")
                 if dhw_target is not None:
                     dhw_allowed = self.get_property_constraints(
                         device,
                         "heating.dhw.temperature.main",
-                        cmd_name="setTargetTemperature",
-                        param_name="targetTemperature",
+                        cmd_name=("setTargetTemperature", "setTemperature"),
+                        param_name=("temperature", "targetTemperature"),
                         default_range="10 - 65 °C",
                     )
                     record(
@@ -1210,65 +1303,35 @@ class VitoconnectDaemon:
                         record(f"{c_prefix}/room_temperature", round(room_t, 2), "°C", f"Heizkreis {c_idx}: Raumtemperatur")
 
                     c_id = getattr(circuit, "circuit", c_idx)
-                    normal_t = self.safe_get(circuit, "getNormalTargetTemperature")
-                    if normal_t is not None:
-                        norm_allowed = self.get_property_constraints(
-                            circuit,
-                            f"heating.circuits.{c_id}.operating.programs.normal",
-                            cmd_name="setTargetTemperature",
-                            param_name="targetTemperature",
-                            default_range="10 - 30 °C",
-                        )
-                        record(
-                            f"{c_prefix}/normal_temperature",
-                            normal_t,
-                            "°C",
-                            f"Heizkreis {c_idx}: Normal-Sollwert",
-                            writable=True,
-                            set_topic=f"{c_set_prefix}/normal_temperature",
-                            allowed_values=norm_allowed,
-                            command_name="setTargetTemperature",
-                        )
-
-                    comfort_t = self.safe_get(circuit, "getComfortTargetTemperature")
-                    if comfort_t is not None:
-                        comf_allowed = self.get_property_constraints(
-                            circuit,
-                            f"heating.circuits.{c_id}.operating.programs.comfort",
-                            cmd_name="setTargetTemperature",
-                            param_name="targetTemperature",
-                            default_range="10 - 30 °C",
-                        )
-                        record(
-                            f"{c_prefix}/comfort_temperature",
-                            comfort_t,
-                            "°C",
-                            f"Heizkreis {c_idx}: Komfort-Sollwert",
-                            writable=True,
-                            set_topic=f"{c_set_prefix}/comfort_temperature",
-                            allowed_values=comf_allowed,
-                            command_name="setComfortTargetTemperature",
-                        )
-
-                    reduced_t = self.safe_get(circuit, "getReducedTargetTemperature")
-                    if reduced_t is not None:
-                        red_allowed = self.get_property_constraints(
-                            circuit,
-                            f"heating.circuits.{c_id}.operating.programs.reduced",
-                            cmd_name="setTargetTemperature",
-                            param_name="targetTemperature",
-                            default_range="10 - 30 °C",
-                        )
-                        record(
-                            f"{c_prefix}/reduced_temperature",
-                            reduced_t,
-                            "°C",
-                            f"Heizkreis {c_idx}: Absenk-Sollwert",
-                            writable=True,
-                            set_topic=f"{c_set_prefix}/reduced_temperature",
-                            allowed_values=red_allowed,
-                            command_name="setReducedTargetTemperature",
-                        )
+                    for prog_key, prog_label in (
+                        ("normal", "Normal-Sollwert"),
+                        ("comfort", "Komfort-Sollwert"),
+                        ("reduced", "Absenk-Sollwert"),
+                    ):
+                        cap = prog_key.capitalize()
+                        prog_temp = self.safe_get(circuit, f"get{cap}Temperature")
+                        if prog_temp is None:
+                            prog_temp = self.safe_get(circuit, f"get{cap}TargetTemperature")
+                        if prog_temp is None and callable(getattr(circuit, "getDesiredTemperatureForProgram", None)):
+                            prog_temp = self.safe_get(lambda c=circuit, p=prog_key: c.getDesiredTemperatureForProgram(p))
+                        if prog_temp is not None:
+                            prog_allowed = self.get_property_constraints(
+                                circuit,
+                                f"heating.circuits.{c_id}.operating.programs.{prog_key}",
+                                cmd_name=("setTemperature", "setTargetTemperature"),
+                                param_name=("targetTemperature", "temperature"),
+                                default_range="10 - 30 °C",
+                            )
+                            record(
+                                f"{c_prefix}/{prog_key}_temperature",
+                                prog_temp,
+                                "°C",
+                                f"Heizkreis {c_idx}: {prog_label}",
+                                writable=True,
+                                set_topic=f"{c_set_prefix}/{prog_key}_temperature",
+                                allowed_values=prog_allowed,
+                                command_name=f"set{cap}Temperature",
+                            )
 
 
                     slope = self.safe_get(circuit, "getHeatingCurveSlope")
