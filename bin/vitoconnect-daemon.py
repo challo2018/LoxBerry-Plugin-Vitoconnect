@@ -10,8 +10,13 @@ import os
 import sys
 import time
 import json
+import math
+import re
+import stat
+import tempfile
 import signal
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -277,14 +282,33 @@ class VitoconnectDaemon:
         self.force_poll = False
         self.base_topic = "vitoconnect"
         self.poll_interval = 120
-        self.heartbeat_interval = 1800  # 30 min
+        self.heartbeat_interval = 1800  # 30 min: republish unchanged Viessmann values
+        # Dedicated daemon heartbeat: independent of Viessmann API calls/polling.
+        self.daemon_heartbeat_interval = 60  # seconds
+        self._daemon_heartbeat_stop = threading.Event()
+        self._daemon_heartbeat_thread = None
         self.current_loglevel = None
         self.rate_limit_until = 0
         self.consecutive_invalid_data = 0
+        # Updated after a self-initiated config write to avoid unnecessary
+        # Viessmann re-authentication in the config-file watchdog.
+        self._last_cfg_mtime_ns = None
+        # Updated during normal feature polling; does not create extra API requests.
+        self._schedule_constraints = {}
+        self._last_schedule_write = {}
 
     def apply_poll_interval(self):
-        """Parse Cron.interval from self.config and apply clamped poll_interval (>= 60s)."""
+        """Apply the same interval representation used by the existing web UI."""
         interval_raw = self.config.get("Cron", {}).get("interval", "120")
+        # When the UI stores a minute count such as '3' rather than '180' or
+        # '3min', resolve it against its real selectable option values first.
+        options = self._poll_interval_web_choices(interval_raw)
+        matching = [seconds for seconds, raw in options.items()
+                    if str(raw) == str(interval_raw).strip()]
+        if matching:
+            self.poll_interval = matching[0]
+            return
+        # Preserve the plugin's legacy formats, including 'hourly'.
         try:
             if isinstance(interval_raw, str):
                 s = interval_raw.strip().lower()
@@ -299,6 +323,202 @@ class VitoconnectDaemon:
                 self.poll_interval = max(60, int(interval_raw))
         except Exception:
             self.poll_interval = 120
+
+    def effective_poll_interval(self) -> int:
+        """Return the interval currently used, including the low-quota throttle."""
+        if self.quota.is_quota_critical():
+            return max(300, self.poll_interval * 2)
+        return self.poll_interval
+
+    def publish_poll_interval_status(self, force: bool = False):
+        """Expose the configured poll interval via the quota and legacy config topics.
+
+        The effective interval remains an internal quota-protection mechanism;
+        it is not exposed as a second data point.
+        """
+        for branch in ("quota", "config"):
+            self.publish(f"{self.base_topic}/{branch}/poll_interval", self.poll_interval,
+                         retain=True, force=force)
+
+    def publish_poll_interval_result(self, result: dict):
+        """Publish the same set-command acknowledgement on both topic branches."""
+        payload = json.dumps(result)
+        for branch in ("quota", "config"):
+            self.publish(f"{self.base_topic}/{branch}/poll_interval_result", payload, force=True)
+
+    @staticmethod
+    def _interval_seconds_from_ui_option(raw_value: str, display_label: str):
+        """Convert a rendered poll-interval select option into seconds."""
+        value = raw_value.strip().lower()
+        # Never copy PHP/JS expressions from a template into config.json.
+        if not re.fullmatch(r"(?:[0-9]+(?:s|sec|secs|min|mins|h|hr|hour|hours)?|hourly)", value):
+            return None
+        label = re.sub(r"<[^>]*>", " ", display_label).strip().lower()
+        label_match = re.search(
+            r"(\d+)\s*(sekunden?|seconds?|sec|s|minuten?|minutes?|mins?|stunden?|hours?|hrs?)\b",
+            label,
+        )
+        if label_match:
+            number = int(label_match.group(1))
+            unit = label_match.group(2)
+            if unit.startswith(("sek", "sec")) or unit == "s":
+                return number
+            if unit.startswith(("min",)):
+                return number * 60
+            if unit.startswith(("stu", "hou", "hr")):
+                return number * 3600
+        if value.isdecimal():
+            return int(value)
+        match = re.fullmatch(r"(\d+)\s*(s|sec|secs|min|mins|h|hr|hour|hours)", value)
+        if match:
+            number, unit = int(match.group(1)), match.group(2)
+            return number * (3600 if unit in ("h", "hr", "hour", "hours")
+                             else 60 if unit.startswith("min") else 1)
+        return None
+
+    def _poll_interval_web_choices(self, current_raw=None):
+        """Discover dropdown choices from the installed web UI; return seconds->stored value.
+
+        The frontend is authoritative when a literal interval <select> is found.
+        Otherwise use a deliberately conservative fallback of common minute
+        intervals and preserve the current Cron.interval representation style.
+        """
+        cached = getattr(self, "_cached_poll_choices", None)
+        if cached is not None:
+            return dict(cached)
+
+        frontend_dir = Path(LBHOMEDIR) / "webfrontend/htmlauth/plugins" / PLUGIN_NAME
+        choices = {}
+        if frontend_dir.is_dir():
+            candidates = []
+            for ext in ("*.php", "*.html", "*.htm", "*.tpl"):
+                candidates.extend(frontend_dir.rglob(ext))
+            # Never scan unrelated huge/vendor files. LoxBerry plugin UI is small.
+            for path in candidates[:100]:
+                try:
+                    if path.stat().st_size > 1_000_000:
+                        continue
+                    source = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for select_match in re.finditer(r"<select\b([^>]*)>(.*?)</select>", source,
+                                                flags=re.I | re.S):
+                    attrs, body = select_match.groups()
+                    if not re.search(r"interval|cron", attrs, flags=re.I):
+                        continue
+                    select_choices = {}
+                    for opt in re.finditer(r"<option\b([^>]*)>(.*?)</option>", body,
+                                           flags=re.I | re.S):
+                        value_match = re.search(
+                            r"\bvalue\s*=\s*([\"'])(.*?)\1", opt.group(1), re.I | re.S)
+                        if not value_match:
+                            continue
+                        raw = value_match.group(2).strip()
+                        seconds = self._interval_seconds_from_ui_option(raw, opt.group(2))
+                        if seconds is not None and 60 <= seconds <= 86400:
+                            select_choices[seconds] = raw
+                    # Reject unrelated selects and incomplete template fragments.
+                    if len(select_choices) >= 2:
+                        choices.update(select_choices)
+            if len(choices) >= 2:
+                logger.debug("Polling options read from web UI: %s", sorted(choices))
+                self._cached_poll_choices = dict(choices)
+                return choices
+
+        # When the UI has dynamic PHP-generated options, avoid accepting every
+        # arbitrary integer. The conservative fallback can be refined once the
+        # exact dropdown source is available.
+        known_seconds = (60, 120, 180, 300, 600, 900)
+        current = str(current_raw if current_raw is not None else
+                      self.config.get("Cron", {}).get("interval", "120")).strip().lower()
+        use_min_suffix = bool(re.fullmatch(r"\d+min", current))
+        choices = {n: (f"{n // 60}min" if use_min_suffix else str(n))
+                   for n in known_seconds}
+        logger.debug("Dropdown could not be parsed; using conservative poll intervals: %s",
+                     known_seconds)
+        return choices
+
+    def set_poll_interval(self, value: str) -> bool:
+        """Persist a new polling interval in Cron.interval (integer seconds).
+
+        A rejected write leaves the existing configuration and interval intact.
+        """
+        raw = str(value).strip()
+        number_match = re.fullmatch(r"([0-9]+)(?:\.0+)?", raw)
+        if not number_match or len(number_match.group(1)) > 8:
+            reason = "expected whole seconds (e.g. 300 or 300.0)"
+            logger.warning("Rejected poll interval %r: %s", value, reason)
+            self.publish_poll_interval_result({"ok": False, "error": reason})
+            return False
+        seconds = int(number_match.group(1))
+        tmp_path = None
+        try:
+            # Always start from the current file, not just the cached in-memory
+            # settings, so unrelated plugin settings are not overwritten.
+            with self.config_path.open("r", encoding="utf-8") as handle:
+                cfg = json.load(handle)
+            if not isinstance(cfg, dict):
+                raise ValueError("config.json does not contain a JSON object")
+            cron = cfg.get("Cron", {})
+            if not isinstance(cron, dict):
+                raise ValueError("Cron config section is not a JSON object")
+            choices = self._poll_interval_web_choices(cron.get("interval", "120"))
+            if seconds not in choices:
+                reason = ("not a selectable web UI interval; allowed seconds: " +
+                          ", ".join(str(n) for n in sorted(choices)))
+                logger.warning("Rejected poll interval %s: %s", seconds, reason)
+                self.publish_poll_interval_result({
+                    "ok": False, "error": reason, "allowed_seconds": sorted(choices)})
+                return False
+            # Use the exact option value from the frontend where available.
+            # In particular, preserve e.g. '3min' instead of storing '180'
+            # when the existing web UI uses minute-suffixed option values.
+            selected_value = choices[seconds]
+            cron["interval"] = selected_value
+            cfg["Cron"] = cron
+
+            original_stat = self.config_path.stat()
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".config-poll-", suffix=".tmp",
+                dir=str(self.config_path.parent),
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(cfg, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, stat.S_IMODE(original_stat.st_mode))
+            # Keep config ownership intact where possible (e.g. when run as root).
+            if hasattr(os, "chown"):
+                try:
+                    new_stat = os.stat(tmp_path)
+                    if (new_stat.st_uid, new_stat.st_gid) != (original_stat.st_uid, original_stat.st_gid):
+                        os.chown(tmp_path, original_stat.st_uid, original_stat.st_gid)
+                except OSError:
+                    pass
+            os.replace(tmp_path, self.config_path)
+            tmp_path = None
+
+            self.config = cfg
+            self.apply_poll_interval()
+            # The daemon itself updated only Cron.interval. Do not trigger
+            # config-reload OAuth reinitialization in the main loop.
+            self._last_cfg_mtime_ns = self.config_path.stat().st_mtime_ns
+            logger.info("Polling interval set to %d seconds via MQTT and saved in %s",
+                        self.poll_interval, self.config_path)
+            self.publish_poll_interval_status(force=True)
+            self.publish_poll_interval_result({"ok": True, "seconds": self.poll_interval})
+            return True
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            logger.error("Failed to save polling interval: %s", exc)
+            self.publish_poll_interval_result({"ok": False, "error": "config save failed"})
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def load_config(self):
         if not self.config_path.exists():
@@ -580,6 +800,13 @@ class VitoconnectDaemon:
         else:
             logger.info("MQTT connecting without authentication (anonymous)")
 
+        # Broker sends this retained offline state if the connection ends
+        # without an MQTT DISCONNECT (crash, lost network, killed process).
+        # Must be configured BEFORE connect().
+        self.mqtt_client.will_set(
+            f"{self.base_topic}/status", payload="offline", qos=1, retain=True
+        )
+
         self.mqtt_client.on_connect = self._on_mqtt_connect
         self.mqtt_client.on_disconnect = self._on_mqtt_disconnect
         self.mqtt_client.on_message = self._on_mqtt_message
@@ -600,8 +827,19 @@ class VitoconnectDaemon:
             set_topic = f"{self.base_topic}/set/#"
             client.subscribe(set_topic)
             client.subscribe(f"{self.base_topic}/poll")
-            logger.info(f"Subscribed to command topics: {set_topic}")
-            self.publish(f"{self.base_topic}/status", "online", retain=True, force=True)
+            client.subscribe(f"{self.base_topic}/get/config/poll_interval")  # legacy
+            client.subscribe(f"{self.base_topic}/get/quota/poll_interval")
+            logger.info(f"Subscribed to command topics: {set_topic} and poll interval get")
+            # Publish retained online status at QoS 1; match the Last Will topic.
+            self._publish_daemon_status(client, "online")
+            # Immediate heartbeat on every successful MQTT (re)connect.
+            self.publish_daemon_heartbeat(force=True)
+            self.publish_poll_interval_status(force=True)
+            # Clear retained values from previous versions so old effective
+            # interval topics do not persist in the broker or Loxone MQTT tree.
+            for branch in ("quota", "config"):
+                self.publish(f"{self.base_topic}/{branch}/poll_interval_effective", "",
+                             retain=True, force=True)
         else:
             err_hints = {
                 1: "Connection refused: incorrect protocol version",
@@ -622,6 +860,60 @@ class VitoconnectDaemon:
                 except Exception:
                     pass
 
+    def _publish_daemon_status(self, client, status: str, wait: bool = False):
+        """Publish retained daemon connection status (QoS 1 for reliable shutdown)."""
+        topic = f"{self.base_topic}/status"
+        try:
+            info = client.publish(topic, status, qos=1, retain=True)
+            if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                logger.warning("MQTT status publish returned rc=%s", info.rc)
+                return
+            self.last_published[topic] = status
+            if wait:
+                # Graceful shutdown must deliver offline before loop_stop().
+                info.wait_for_publish(timeout=3)
+        except Exception as exc:
+            logger.warning("Could not publish MQTT daemon status %s: %s", status, exc)
+
+    def publish_daemon_heartbeat(self, force: bool = False):
+        """Publish a changing Unix timestamp independently of the Viessmann API."""
+        client = self.mqtt_client
+        if client is None:
+            return
+        try:
+            if not force and not client.is_connected():
+                return
+            self.publish(
+                f"{self.base_topic}/daemon/heartbeat",
+                int(time.time()), retain=True, force=True,
+            )
+        except Exception as exc:
+            logger.warning("Daemon heartbeat publish failed: %s", exc)
+
+    def _daemon_heartbeat_worker(self):
+        """Keep reporting daemon liveness even when an API request is slow."""
+        while not self._daemon_heartbeat_stop.wait(self.daemon_heartbeat_interval):
+            self.publish_daemon_heartbeat()
+
+    def start_daemon_heartbeat(self):
+        """Start at most one background heartbeat worker."""
+        if self._daemon_heartbeat_thread and self._daemon_heartbeat_thread.is_alive():
+            return
+        self._daemon_heartbeat_stop.clear()
+        self._daemon_heartbeat_thread = threading.Thread(
+            target=self._daemon_heartbeat_worker,
+            name="vitoconnect-daemon-heartbeat",
+            daemon=True,
+        )
+        self._daemon_heartbeat_thread.start()
+        logger.info("MQTT daemon heartbeat enabled (every %ss)", self.daemon_heartbeat_interval)
+
+    def stop_daemon_heartbeat(self):
+        """Stop heartbeat before publishing the final offline state."""
+        self._daemon_heartbeat_stop.set()
+        if self._daemon_heartbeat_thread and self._daemon_heartbeat_thread.is_alive():
+            self._daemon_heartbeat_thread.join(timeout=3)
+
     def _on_mqtt_disconnect(self, client, userdata, flags_or_rc, rc=None, properties=None):
         actual_rc = rc if rc is not None else flags_or_rc
         rc_code = getattr(actual_rc, "value", actual_rc)
@@ -638,6 +930,25 @@ class VitoconnectDaemon:
                 self.force_poll = True
                 return
 
+            # Polling interval is a local daemon setting, not a Viessmann API
+            # feature. Handle it before generic feature command routing.
+            if topic in (
+                f"{self.base_topic}/get/quota/poll_interval",
+                f"{self.base_topic}/get/config/poll_interval",
+            ):
+                self.publish_poll_interval_status(force=True)
+                return
+            if topic in (
+                f"{self.base_topic}/set/quota/poll_interval",
+                f"{self.base_topic}/set/config/poll_interval",
+            ):
+                # Commands must not be replayed automatically from retained MQTT.
+                if getattr(msg, "retain", False):
+                    logger.warning("Ignoring retained poll interval set command")
+                    return
+                self.set_poll_interval(payload)
+                return
+
             prefix = f"{self.base_topic}/set/"
             if topic.startswith(prefix):
                 subtopic = topic[len(prefix):]
@@ -652,6 +963,143 @@ class VitoconnectDaemon:
         except Exception as e:
             logger.debug(f"Property lookup error ({prop_name}): {e}")
             return default
+
+    @staticmethod
+    def _numeric_or_zero(value, command_name: str, allow_empty_zero: bool = True) -> float:
+        """Normalize numeric MQTT inputs, rejecting empty temperature setpoints.
+
+        Empty string is converted to 0.0 only for explicitly allowed actions.
+        For temperature setpoints, a missing numeric value must NOT trigger a
+        Viessmann API request (0 °C can be invalid). Schedules/modes are separate.
+        """
+        if isinstance(value, str) and not value.strip():
+            if not allow_empty_zero:
+                raise ValueError(f"Empty numeric setpoint for {command_name}; write skipped")
+            logger.warning(
+                "Empty numeric command value for %s interpreted as 0.0; "
+                "verify that a zero setpoint is intentional and supported",
+                command_name,
+            )
+            return 0.0
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError(f"Non-finite numeric command value for {command_name}: {value!r}")
+        return result
+
+    @staticmethod
+    def _is_validated_schedule_feature(feature_name: str) -> bool:
+        """Only validate heating-circuit and DHW schedule write commands."""
+        return (
+            feature_name == "heating.dhw.schedule"
+            or bool(re.fullmatch(r"heating\.circuits\.\d+\.heating\.schedule", feature_name))
+        )
+
+    def _validate_schedule_write(self, feature_name: str, payload):
+        """Return a validated setSchedule API payload, or raise ValueError.
+
+        Accept a raw Viessmann weekday schedule or {'newSchedule': schedule}.
+        Partial weekday updates are valid, but an entirely empty schedule is
+        rejected to avoid accidental clearing after empty/invalid Loxone text.
+        API-specific modes, resolution and maxEntries are checked against the
+        feature metadata cached during ordinary polling when available.
+        DHW follows this installation's simpler one-window-per-day profile:
+        mode 'on', position 0, and a 10-minute time grid (unless API metadata
+        explicitly provides a different time resolution).
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("schedule payload must be a JSON object")
+        if "newSchedule" in payload:
+            if set(payload) != {"newSchedule"}:
+                raise ValueError("newSchedule wrapper must not contain unrelated keys")
+            schedule = payload["newSchedule"]
+        else:
+            schedule = payload
+
+        if not isinstance(schedule, dict) or not schedule:
+            raise ValueError("newSchedule must contain at least one weekday")
+        valid_days = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+        unknown_days = set(schedule) - valid_days
+        if unknown_days:
+            raise ValueError(f"unknown schedule weekday(s): {', '.join(sorted(map(str, unknown_days)))}")
+
+        is_dhw = feature_name == "heating.dhw.schedule"
+        constraints = self._schedule_constraints.get(feature_name, {})
+        if not isinstance(constraints, dict):
+            constraints = {}
+        allowed_modes = constraints.get("modes")
+        allowed_modes = set(allowed_modes) if isinstance(allowed_modes, list) and all(
+            isinstance(mode, str) for mode in allowed_modes
+        ) else None
+        max_entries = constraints.get("maxEntries")
+        if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries <= 0:
+            max_entries = None
+        resolution = constraints.get("resolution")
+        if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution <= 0:
+            resolution = None
+
+        if is_dhw and resolution is None:
+            resolution = 10
+
+        overlap_allowed = constraints.get("overlapAllowed", False)
+        num_periods = 0
+
+        def parse_minute(t, *, end=False):
+            if not isinstance(t, str) or not re.fullmatch(r"\d{2}:\d{2}", t):
+                raise ValueError(f"invalid schedule time {t!r}; expected HH:MM")
+            h, m = map(int, t.split(":"))
+            if h == 24 and m == 0 and end:
+                return 1440
+            if not (0 <= h <= 23 and 0 <= m <= 59):
+                raise ValueError(f"invalid schedule time {t!r}")
+            return h * 60 + m
+
+        for day, entries in schedule.items():
+            if not isinstance(entries, list):
+                raise ValueError(f"{day} must be a list of time periods")
+            if max_entries is not None and len(entries) > max_entries:
+                raise ValueError(f"{day} has {len(entries)} entries; API allows {max_entries}")
+            if len(entries) > 32:
+                raise ValueError(f"{day} has an unreasonable number of periods")
+            time_ranges = []
+            positions = []
+            for i, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    raise ValueError(f"{day}[{i}] must be an object")
+                required = {"start", "end", "mode", "position"}
+                missing = required - set(entry)
+                if missing:
+                    raise ValueError(f"{day}[{i}] missing: {', '.join(sorted(missing))}")
+                start = parse_minute(entry["start"])
+                end = parse_minute(entry["end"], end=True)
+                if end <= start:
+                    raise ValueError(f"{day}[{i}] must end after it starts")
+                if resolution and (start % resolution != 0 or end % resolution != 0):
+                    raise ValueError(f"{day}[{i}] times must use {resolution}-minute increments")
+                mode = entry["mode"]
+                if not isinstance(mode, str) or not mode.strip() or mode != mode.strip():
+                    raise ValueError(f"{day}[{i}] needs a nonempty schedule mode")
+                # Reject common placeholder/error values even if the API did
+                # not publish a mode allowlist; never forward them as modes.
+                if re.search(r"(?i)\b(?:undefined|unknown|invalid|placeholder|error|nan|null|none)\b", mode):
+                    raise ValueError(f"{day}[{i}] contains a placeholder/error mode")
+                if allowed_modes is not None and mode not in allowed_modes:
+                    raise ValueError(f"{day}[{i}] mode {mode!r} is not allowed by API; expected {sorted(allowed_modes)}")
+                position = entry["position"]
+                if type(position) is not int or position < 0:
+                    raise ValueError(f"{day}[{i}] position must be a nonnegative integer")
+                positions.append(position)
+                time_ranges.append((start, end))
+                num_periods += 1
+            if sorted(positions) != list(range(len(entries))):
+                raise ValueError(f"{day}: positions must be unique, starting at 0 without gaps")
+            if not overlap_allowed:
+                sorted_ranges = sorted(time_ranges)
+                for (prev_start, prev_end), (curr_start, curr_end) in zip(sorted_ranges, sorted_ranges[1:]):
+                    if curr_start < prev_end:
+                        raise ValueError(f"{day}: overlapping periods are not allowed")
+        if num_periods == 0:
+            raise ValueError("schedule has no time periods; refusing potentially destructive empty update")
+        return {"newSchedule": schedule}
 
     def handle_command(self, subtopic: str, value: str):
         """Execute command via PyViCare with full error shielding."""
@@ -719,15 +1167,15 @@ class VitoconnectDaemon:
                     circuit = circuits[circuit_idx]
                     cmd = parts[-1]
                     if cmd in ["target_temperature", "normal_temperature", "normal"]:
-                        temp = float(value)
+                        temp = self._numeric_or_zero(value, subtopic, allow_empty_zero=False)
                         logger.info(f"Setting Circuit {circuit_idx} normal temperature to {temp}°C")
                         self._set_circuit_program_temperature(device, circuit, circuit_idx, "normal", temp)
                     elif cmd in ["comfort_temperature", "comfort"]:
-                        temp = float(value)
+                        temp = self._numeric_or_zero(value, subtopic, allow_empty_zero=False)
                         logger.info(f"Setting Circuit {circuit_idx} comfort temperature to {temp}°C")
                         self._set_circuit_program_temperature(device, circuit, circuit_idx, "comfort", temp)
                     elif cmd in ["reduced_temperature", "reduced"]:
-                        temp = float(value)
+                        temp = self._numeric_or_zero(value, subtopic, allow_empty_zero=False)
                         logger.info(f"Setting Circuit {circuit_idx} reduced temperature to {temp}°C")
                         self._set_circuit_program_temperature(device, circuit, circuit_idx, "reduced", temp)
                     elif cmd in ["mode", "operating_mode"]:
@@ -738,10 +1186,10 @@ class VitoconnectDaemon:
                     return
 
             # DHW Commands (simple topics like dhw/target_temperature or dhw/temperature or dhw/one_time_charge)
-            if not sub.startswith("features/") and "dhw" in sub and ("target_temperature" in sub or "temperature" in sub or "one_time_charge" in sub):
+            if sub in ("dhw/target_temperature", "dhw/temperature", "dhw/one_time_charge"):
                 raw_cfg = getattr(device, "_raw_config", None)
-                if "target_temperature" in sub or "temperature" in sub:
-                    temp = float(value)
+                if sub in ("dhw/target_temperature", "dhw/temperature"):
+                    temp = self._numeric_or_zero(value, subtopic, allow_empty_zero=False)
                     logger.info(f"Setting DHW target temperature to {temp}°C")
                     if hasattr(device, "setDomesticHotWaterTemperature"):
                         device.setDomesticHotWaterTemperature(temp)
@@ -800,11 +1248,42 @@ class VitoconnectDaemon:
                 except Exception:
                     pass
 
-                # Infer action if not specified
+                # A DHW hysteresis feature has three distinct actions. The property
+                # alone is NOT a Viessmann command; do not infer setTargetTemperature.
+                hysteresis_feature = "heating.dhw.temperature.hysteresis"
+                hysteresis_actions = {
+                    "value": "setHysteresis",
+                    "switchOnValue": "setHysteresisSwitchOnValue",
+                    "switchOffValue": "setHysteresisSwitchOffValue",
+                }
+                if not action and feat_name.startswith(hysteresis_feature + "."):
+                    prop_name = feat_name[len(hysteresis_feature) + 1:]
+                    action = hysteresis_actions.get(prop_name)
+                    if action:
+                        feat_name = hysteresis_feature
+
+                if feat_name == hysteresis_feature and not action:
+                    logger.warning(
+                        "Ambiguous DHW hysteresis command '%s': specify "
+                        "/setHysteresis, /setHysteresisSwitchOnValue or "
+                        "/setHysteresisSwitchOffValue in the MQTT topic.",
+                        subtopic,
+                    )
+                    return
+
+                # Infer action for other features if not specified
                 if not action:
                     if "schedule" in feat_name:
                         action = "setSchedule"
-                    elif "operating.programs." in feat_name:
+                    elif (
+                        ".operating.programs." in feat_name
+                        and feat_name.rsplit(".", 1)[-1] in (
+                            "normal", "reduced", "comfort",
+                            "normalCooling", "reducedCooling", "comfortCooling",
+                        )
+                    ):
+                        # Circuit program temperatures use setTemperature,
+                        # not setMode or DHW's setTargetTemperature.
                         action = "setTemperature"
                     elif "temperature" in feat_name or feat_name.endswith(".main") or feat_name.endswith(".top"):
                         action = "setTargetTemperature"
@@ -815,20 +1294,70 @@ class VitoconnectDaemon:
 
                 # Infer payload structure for Viessmann API commands
                 if action == "setSchedule":
-                    if isinstance(payload_val, dict) and "newSchedule" not in payload_val:
+                    if self._is_validated_schedule_feature(feat_name):
+                        try:
+                            payload_val = self._validate_schedule_write(feat_name, payload_val)
+                        except ValueError as validation_error:
+                            logger.warning(
+                                "Schedule write rejected before Viessmann API (%s): %s",
+                                feat_name, validation_error,
+                            )
+                            return
+                        # Prevent duplicate POSTs triggered by the same Loxone
+                        # computation event; deliberate later updates are allowed.
+                        schedule_key = (id(device), feat_name)
+                        canonical_json = json.dumps(payload_val, sort_keys=True, separators=(",", ":"))
+                        previous = self._last_schedule_write.get(schedule_key)
+                        if previous and previous[0] == canonical_json and time.monotonic() - previous[1] < 15:
+                            logger.info("Suppressing duplicate schedule write within 15s for %s", feat_name)
+                            return
+                    elif isinstance(payload_val, dict) and "newSchedule" not in payload_val:
                         payload_val = {"newSchedule": payload_val}
                 elif action == "setTemperature":
-                    if not isinstance(payload_val, dict):
-                        try:
-                            payload_val = {"targetTemperature": float(payload_val)}
-                        except ValueError:
-                            payload_val = {"targetTemperature": payload_val}
+                    if isinstance(payload_val, dict):
+                        for key in ("targetTemperature", "temperature"):
+                            if key in payload_val:
+                                payload_val[key] = self._numeric_or_zero(
+                                    payload_val[key], f"{feat_name}/{action}/{key}",
+                                    allow_empty_zero=False,
+                                )
+                    else:
+                        payload_val = {
+                            "targetTemperature": self._numeric_or_zero(payload_val, f"{feat_name}/{action}", allow_empty_zero=False)
+                        }
                 elif action == "setTargetTemperature":
-                    if not isinstance(payload_val, dict):
-                        try:
-                            payload_val = {"temperature": float(payload_val)}
-                        except ValueError:
-                            payload_val = {"temperature": payload_val}
+                    if isinstance(payload_val, dict):
+                        for key in ("temperature", "targetTemperature"):
+                            if key in payload_val:
+                                payload_val[key] = self._numeric_or_zero(
+                                    payload_val[key], f"{feat_name}/{action}/{key}",
+                                    allow_empty_zero=False,
+                                )
+                    else:
+                        payload_val = {
+                            "temperature": self._numeric_or_zero(payload_val, f"{feat_name}/{action}", allow_empty_zero=False)
+                        }
+                elif action in (
+                    "setHysteresis",
+                    "setHysteresisSwitchOnValue",
+                    "setHysteresisSwitchOffValue",
+                ):
+                    # PyViCare expects the parameter "hysteresis" (Kelvin), not
+                    # "temperature". Accept a number or {"hysteresis": number}.
+                    raw_hysteresis = (
+                        payload_val.get("hysteresis")
+                        if isinstance(payload_val, dict)
+                        else payload_val
+                    )
+                    payload_val = {"hysteresis": self._numeric_or_zero(raw_hysteresis, f"{feat_name}/{action}")}
+                elif action == "setCurve" and isinstance(payload_val, dict):
+                    # A curve requires multiple parameters: normalize numeric fields
+                    # independently, but never invent missing parameters.
+                    for key in ("slope", "shift", "level", "offset"):
+                        if key in payload_val:
+                            payload_val[key] = self._numeric_or_zero(
+                                payload_val[key], f"{feat_name}/{action}/{key}"
+                            )
                 elif action == "setMode":
                     if not isinstance(payload_val, dict):
                         payload_val = {"mode": str(payload_val)}
@@ -840,6 +1369,8 @@ class VitoconnectDaemon:
                 if raw_cfg and hasattr(raw_cfg, "service"):
                     logger.info(f"Setting raw feature {feat_name} via action {action} with value {payload_val}")
                     raw_cfg.service.setProperty(raw_cfg.accessor, feat_name, action, payload_val)
+                    if action == "setSchedule" and self._is_validated_schedule_feature(feat_name):
+                        self._last_schedule_write[(id(device), feat_name)] = (canonical_json, time.monotonic())
                     self.quota.record_call()
                     self.force_poll = True
                     return
@@ -848,6 +1379,9 @@ class VitoconnectDaemon:
         except PyViCareRateLimitError:
             logger.warning(f"Viessmann API rate limit hit while executing '{subtopic}'! Entering 120s cooldown.")
             self.rate_limit_until = time.time() + 120
+        except ValueError as e:
+            # Local input validation failure: do not call the Viessmann API.
+            logger.warning("Command rejected before Viessmann API (%s): %s", subtopic, e)
         except Exception as e:
             logger.error(f"Error executing command '{subtopic}' with value '{value}': {e}", exc_info=True)
 
@@ -1260,7 +1794,10 @@ class VitoconnectDaemon:
                     record(f"{dev_prefix}/errors/active", json.dumps(active_errors), "", "Aktive Fehlermeldungen")
 
                 # Heating Circuits
-                circuits = getattr(device, "circuits", [])
+                try:
+                    circuits = getattr(device, "circuits", [])
+                except PyViCareNotSupportedFeatureError:
+                    circuits = []
                 for c_idx, circuit in enumerate(circuits):
                     c_prefix = f"{dev_prefix}/circuit_{c_idx}"
                     c_set_prefix = f"{set_prefix}/circuit_{c_idx}"
@@ -1372,6 +1909,16 @@ class VitoconnectDaemon:
                             
                             # Check for writable commands and extract constraints/allowed values
                             commands = f_item.get("commands", {})
+                            if self._is_validated_schedule_feature(f_name) and isinstance(commands, dict):
+                                command_spec = commands.get("setSchedule", {})
+                                params = command_spec.get("params") if isinstance(command_spec, dict) else {}
+                                if not isinstance(params, dict):
+                                    params = {}
+                                schedule_spec = params.get("newSchedule", {})
+                                meta = schedule_spec.get("constraints", {}) if isinstance(schedule_spec, dict) else {}
+                                if isinstance(meta, dict):
+                                    # Reuse metadata from the existing feature poll. No extra API call.
+                                    self._schedule_constraints[f_name] = meta.copy()
                             is_writable = False
                             allowed_val_info = None
                             cmd_name = None
@@ -1425,23 +1972,80 @@ class VitoconnectDaemon:
                                     prop_slug = p_key.replace(".", "/")
                                     f_topic = f"{dev_prefix}/features/{feat_slug}/{prop_slug}"
                                     f_set = f"{set_prefix}/features/{feat_slug}" if is_writable else None
-                                    
-                                    # Record with feature name as description and command constraints
+                                    prop_writable = is_writable
+                                    prop_command = cmd_name
+                                    prop_allowed = allowed_val_info
+
+                                    # A feature can have several properties but different
+                                    # API actions per property. For DHW hysteresis, do not
+                                    # mark switchOffValue writable just because e.g.
+                                    # setHysteresisSwitchOnValue is executable.
+                                    if f_name == "heating.dhw.temperature.hysteresis":
+                                        hysteresis_actions = {
+                                            "value": "setHysteresis",
+                                            "switchOnValue": "setHysteresisSwitchOnValue",
+                                            "switchOffValue": "setHysteresisSwitchOffValue",
+                                        }
+                                        desired_command = hysteresis_actions.get(p_key)
+                                        command_meta = (commands.get(desired_command)
+                                                        if isinstance(commands, dict) and desired_command else None)
+                                        prop_writable = (
+                                            isinstance(command_meta, dict)
+                                            and command_meta.get("isExecutable") is True
+                                        )
+                                        prop_command = desired_command if prop_writable else None
+                                        f_set = (
+                                            f"{set_prefix}/features/{feat_slug}/{desired_command}"
+                                            if prop_writable else None
+                                        )
+                                        prop_allowed = None
+                                        if prop_writable:
+                                            constraints = (
+                                                command_meta.get("params", {})
+                                                .get("hysteresis", {})
+                                                .get("constraints", {})
+                                            )
+                                            if isinstance(constraints, dict):
+                                                if "min" in constraints and "max" in constraints:
+                                                    step = constraints.get("stepping")
+                                                    step_str = f" (Schritt {step})" if step is not None else ""
+                                                    unit_str = f" {constraints.get('unit', 'K')}"
+                                                    prop_allowed = (
+                                                        f"{constraints['min']} - {constraints['max']}"
+                                                        f"{unit_str}{step_str}"
+                                                    )
+
+                                    # Record with the appropriate command for this property
                                     desc_label = f"{f_name}.{p_key}"
                                     record(
                                         f_topic,
                                         val,
                                         unit=unit,
                                         desc=desc_label,
-                                        writable=is_writable,
+                                        writable=prop_writable,
                                         set_topic=f_set,
-                                        allowed_values=allowed_val_info,
-                                        command_name=cmd_name,
+                                        allowed_values=prop_allowed,
+                                        command_name=prop_command,
                                     )
 
                     except Exception as ex:
                         logger.debug(f"Dynamic feature scanning skipped for {dev_prefix}: {ex}")
 
+            # Show local polling configuration beside the API-quota counters
+            # in Status & Live Data. The setting still uses Cron.interval;
+            # config/* MQTT aliases remain available for existing clients.
+            record(
+                f"{self.base_topic}/quota/poll_interval",
+                self.poll_interval,
+                "s",
+                "Abfrage-Intervall",
+                writable=True,
+                set_topic=f"{self.base_topic}/set/quota/poll_interval",
+                allowed_values=", ".join(str(n) for n in
+                    sorted(self._poll_interval_web_choices(
+                        self.config.get("Cron", {}).get("interval", "120")))) + " s",
+                command_name="Abfrage-Intervall setzen",
+            )
             # Quota info
             calls_24h = self.quota.count_24h()
             rem_24h = self.quota.remaining_24h()
@@ -1532,13 +2136,15 @@ class VitoconnectDaemon:
             if not self.init_vicare():
                 logger.warning("Initial Viessmann authentication failed. Will retry in main loop.")
 
+        # Start independently of authentication and successful API polling.
+        self.start_daemon_heartbeat()
         self.update_stats_file()
         last_poll_time = 0
         last_config_check = 0
         last_auth_attempt = 0
         last_mqtt_check = 0
         auth_backoff = 300  # wait 5 min after auth failure before retrying Viessmann
-        last_cfg_mtime = self.config_path.stat().st_mtime if self.config_path.exists() else 0
+        self._last_cfg_mtime_ns = self.config_path.stat().st_mtime_ns if self.config_path.exists() else 0
 
         while self.running:
             now = time.time()
@@ -1566,9 +2172,9 @@ class VitoconnectDaemon:
                 self.update_loglevel()
                 if self.config_path.exists():
                     try:
-                        curr_mtime = self.config_path.stat().st_mtime
-                        if curr_mtime != last_cfg_mtime:
-                            last_cfg_mtime = curr_mtime
+                        curr_mtime_ns = self.config_path.stat().st_mtime_ns
+                        if curr_mtime_ns != self._last_cfg_mtime_ns:
+                            self._last_cfg_mtime_ns = curr_mtime_ns
                             logger.info("Configuration change detected on disk. Reloading...")
                             self.load_config()
                             # Reset auth backoff on new config
@@ -1606,11 +2212,8 @@ class VitoconnectDaemon:
                 continue
 
             # Dynamic interval if quota is running low
-            actual_interval = self.poll_interval
-            if self.quota.is_quota_critical():
-                actual_interval = max(300, self.poll_interval * 2)
-                logger.warning(f"Quota is low! Throttling poll interval to {actual_interval}s")
-
+            actual_interval = self.effective_poll_interval()
+            self.publish_poll_interval_status()
             if self.force_poll or (now - last_poll_time >= actual_interval):
                 self.force_poll = False
                 last_poll_time = now
@@ -1619,11 +2222,14 @@ class VitoconnectDaemon:
             time.sleep(1)
 
         logger.info("Vitoconnect daemon terminating.")
+        self.stop_daemon_heartbeat()
         self.quota.save(force=True)
         if self.mqtt_client:
-            self.publish(f"{self.base_topic}/status", "offline", retain=True, force=True)
-            self.mqtt_client.loop_stop()
+            # Graceful shutdown: publish offline before stopping the MQTT loop.
+            # Unexpected disconnects are handled by the broker's Last Will.
+            self._publish_daemon_status(self.mqtt_client, "offline", wait=True)
             self.mqtt_client.disconnect()
+            self.mqtt_client.loop_stop()
 
         if PID_FILE.exists():
             try:

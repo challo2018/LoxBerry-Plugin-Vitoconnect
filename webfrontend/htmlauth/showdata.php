@@ -188,7 +188,7 @@ $mqtttopic = !empty($config->MQTT->topic) ? $config->MQTT->topic : "vitoconnect"
 	<h4>Live-Datenpunkte deiner Anlage</h4>
 	<p style="font-size: 90%; color: #475569; margin: 0 0 10px 0;">
 		Diese Tabelle zeigt alle aktuell von deiner Viessmann-Anlage gemeldeten Datenpunkte mit aktuellem Live-Wert. 
-		Nutze das Suchfeld, um nach bestimmten Werten zu filtern. Klicke auf <b>[Kopieren]</b>, um das Topic für Loxone in die Zwischenablage zu kopieren.
+		Nutze das Suchfeld, um nach bestimmten Werten zu filtern. Klicke auf <b>[Kopieren]</b>, um den Loxone-Eingangsnamen (mit Unterstrichen statt Schrägstrichen) zu kopieren. Die MQTT-Schreibbefehle weiter unten behalten ihre originalen Topic-Pfade mit Schrägstrichen.
 	</p>
 
 	<div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px;">
@@ -211,7 +211,7 @@ $mqtttopic = !empty($config->MQTT->topic) ? $config->MQTT->topic : "vitoconnect"
 					<th style="min-width: 180px;">Beschreibung / Sensor</th>
 					<th style="min-width: 120px;">Aktueller Wert</th>
 					<th style="min-width: 100px;">Typ</th>
-					<th style="min-width: 250px;">MQTT Topic (für Loxone)</th>
+					<th style="min-width: 250px;">Loxone-Eingangsname (MQTT)</th>
 					<th style="min-width: 80px;">Zeit</th>
 				</tr>
 			</thead>
@@ -362,6 +362,9 @@ function loadLiveValues() {
 			var val = dp.value;
 			var unit = dp.unit ? " " + dp.unit : "";
 			var desc = dp.description || topic;
+			// Only the read/live-data column uses Loxone MQTT Gateway input names.
+			// Keep the real topic and all write/set topics unchanged for MQTT publishing.
+			var loxoneInputName = String(topic).replace(/\//g, "_");
 			var writable = dp.writable;
 			var typeBadge = writable ? "<span class='badge-write'>Lesen/Schreiben</span>" : "<span class='badge-read'>Nur Lesen</span>";
 			var ts = dp.timestamp ? (new Date(dp.timestamp)).toLocaleTimeString() : "-";
@@ -370,11 +373,11 @@ function loadLiveValues() {
 				writableList.push(dp);
 			}
 
-			html += "<tr class='dp-row' data-search='" + (desc + " " + topic).toLowerCase() + "'>";
+			html += "<tr class='dp-row' data-search='" + escapeHtml((desc + " " + topic + " " + loxoneInputName).toLowerCase()) + "'>";
 			html += "<td><b>" + escapeHtml(desc) + "</b></td>";
 			html += "<td><span style='font-size:105%;font-weight:bold;color:#1e293b;'>" + escapeHtml(String(val)) + unit + "</span></td>";
 			html += "<td>" + typeBadge + "</td>";
-			html += "<td><span class=\"mono\">" + escapeHtml(topic) + "</span> <button class=\"lb-btn lb-btn-sm\" style=\"margin-left: 6px; padding: 2px 8px; font-size: 80%;\" onclick=\"copyTopic('" + escapeHtml(topic) + "')\">Kopieren</button></td>";
+			html += "<td><span class=\"mono\">" + escapeHtml(loxoneInputName) + "</span> <button class=\"lb-btn lb-btn-sm\" style=\"margin-left: 6px; padding: 2px 8px; font-size: 80%;\" onclick=\"copyTopic('" + escapeHtml(loxoneInputName) + "')\">Kopieren</button></td>";
 			html += "<td><small style='color:#64748b;'>" + ts + "</small></td>";
 			html += "</tr>";
 		}
