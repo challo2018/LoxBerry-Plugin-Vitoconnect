@@ -296,6 +296,8 @@ class VitoconnectDaemon:
         # Updated during normal feature polling; does not create extra API requests.
         self._schedule_constraints = {}
         self._last_schedule_write = {}
+        # Avoid repeating the same API-vs-telemetry diagnostic on every poll.
+        self._device_online_diagnostics = {}
 
     def apply_poll_interval(self):
         """Apply the same interval representation used by the existing web UI."""
@@ -714,7 +716,10 @@ class VitoconnectDaemon:
             for d in raw_devices:
                 dev_model = getattr(d, "device_model", getattr(d, "getModel", lambda: "Unknown")())
                 dev_type = getattr(d, "device_type", getattr(d, "getDeviceType", lambda: "")())
-                is_online = getattr(d, "status", "") == "Online" if hasattr(d, "status") else True
+                # Installation metadata is a snapshot and can be incorrectly
+                # "Offline" even while the API returns fresh heating telemetry.
+                api_status = getattr(d, "status", None)
+                is_online = self._normalize_device_online_status(api_status)
                 if hasattr(d, "asAutoDetectDevice"):
                     try:
                         typed_dev = d.asAutoDetectDevice()
@@ -724,7 +729,10 @@ class VitoconnectDaemon:
                         setattr(typed_dev, "_is_online", is_online)
                         setattr(typed_dev, "_raw_config", d)
                         self.devices.append(typed_dev)
-                        logger.info(f"Initialized device: {dev_model} ({dev_type}) -> {type(typed_dev).__name__}")
+                        logger.info(
+                            "Initialized device: %s (%s) -> %s; API status=%r, online=%s",
+                            dev_model, dev_type, type(typed_dev).__name__, api_status, is_online,
+                        )
                     except Exception as ex:
                         logger.warning(f"Could not auto-detect typed device for {dev_model}: {ex}. Using raw device.")
                         self.devices.append(d)
@@ -800,11 +808,11 @@ class VitoconnectDaemon:
         else:
             logger.info("MQTT connecting without authentication (anonymous)")
 
-        # Broker sends this retained offline state if the connection ends
-        # without an MQTT DISCONNECT (crash, lost network, killed process).
-        # Must be configured BEFORE connect().
+        # The canonical daemon status is covered by the broker's Last Will.
+        # On an unexpected disconnect it becomes retained "offline" automatically.
+        # Configure the Will BEFORE connecting (MQTT allows only one Will topic).
         self.mqtt_client.will_set(
-            f"{self.base_topic}/status", payload="offline", qos=1, retain=True
+            f"{self.base_topic}/daemon/status", payload="offline", qos=1, retain=True
         )
 
         self.mqtt_client.on_connect = self._on_mqtt_connect
@@ -861,19 +869,26 @@ class VitoconnectDaemon:
                     pass
 
     def _publish_daemon_status(self, client, status: str, wait: bool = False):
-        """Publish retained daemon connection status (QoS 1 for reliable shutdown)."""
-        topic = f"{self.base_topic}/status"
-        try:
-            info = client.publish(topic, status, qos=1, retain=True)
-            if info.rc != mqtt.MQTT_ERR_SUCCESS:
-                logger.warning("MQTT status publish returned rc=%s", info.rc)
-                return
-            self.last_published[topic] = status
-            if wait:
-                # Graceful shutdown must deliver offline before loop_stop().
-                info.wait_for_publish(timeout=3)
-        except Exception as exc:
-            logger.warning("Could not publish MQTT daemon status %s: %s", status, exc)
+        """Publish retained daemon status and the backward-compatible /status alias.
+
+        MQTT Last Will protects the canonical /daemon/status topic on unexpected
+        disconnects. The legacy /status alias is updated on connection and clean
+        shutdown only; after a crash it can retain the old "online" value.
+        Migrate monitoring to /daemon/status plus /daemon/heartbeat.
+        """
+        for suffix in ("daemon/status", "status"):
+            topic = f"{self.base_topic}/{suffix}"
+            try:
+                info = client.publish(topic, status, qos=1, retain=True)
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                    logger.warning("MQTT status publish to %s returned rc=%s", topic, info.rc)
+                    continue
+                self.last_published[topic] = status
+                if wait:
+                    # Confirm each offline message before stopping the network loop.
+                    info.wait_for_publish(timeout=3)
+            except Exception as exc:
+                logger.warning("Could not publish MQTT daemon status %s to %s: %s", status, topic, exc)
 
     def publish_daemon_heartbeat(self, force: bool = False):
         """Publish a changing Unix timestamp independently of the Viessmann API."""
@@ -1501,6 +1516,89 @@ class VitoconnectDaemon:
             pass
         return default_range
 
+    @staticmethod
+    def _primary_device_priority(device) -> int:
+        """Prefer the actual heating device to TCU/communication controllers.
+
+        Viessmann does not guarantee installation-device ordering; a TCU may
+        appear before the boiler/heat pump. This ranking affects ONLY the
+        generic /device/* alias, not numbered or existing per-device topics.
+        """
+        dev_type = str(getattr(device, "_device_type", getattr(device, "device_type", "")) or "").casefold()
+        model = str(getattr(device, "_device_model", getattr(device, "device_model", "")) or "").casefold()
+        if dev_type == "heating" or model.startswith((
+            "vitocal", "vitodens", "vitocrossal", "vitoladens", "vitopend",
+            "vitovalor", "vitoligno", "vscot", "cu401",
+        )):
+            return 0
+        if dev_type in ("ventilation", "electricitystorage", "roomcontrol", "watersoftener"):
+            return 1
+        if dev_type in ("tcu", "vitoconnect", "systemcontroller", "gateway"):
+            return 4
+        if "tcu" in model or "gateway" in model:
+            return 4
+        return 2
+
+    @staticmethod
+    def _normalize_device_online_status(value):
+        """Normalize Viessmann installation-device status without assuming unknown = online.
+
+        The API normally returns 'Online'/'Offline', but other spellings and
+        missing values are possible. Return None if the status is unknown.
+        """
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in ("online", "connected", "true", "1"):
+                return True
+            if normalized in ("offline", "disconnected", "false", "0"):
+                return False
+        return None
+
+    @staticmethod
+    def _has_fresh_device_telemetry(feature, now_epoch: float, max_age_seconds: int) -> bool:
+        """Identify a recently updated sensor value from ALREADY fetched feature data.
+
+        The installation's Online/Offline flag can be wrong or stale. A fresh
+        feature timestamp from a real sensor is independent positive evidence,
+        but an old timestamp must never be treated as proof of availability.
+        Does not trigger any additional Viessmann API requests.
+        """
+        if not isinstance(feature, dict):
+            return False
+        name = feature.get("feature", "")
+        if not isinstance(name, str):
+            return False
+        name_lower = name.lower()
+        if not (name_lower.startswith(("heating.", "ventilation.", "electricity."))
+                and any(part in name_lower for part in (
+                    "sensor", "temperature", "pressure", "compressor", "power",
+                ))):
+            return False
+        if feature.get("isEnabled") is False or feature.get("isReady") is False:
+            return False
+        props = feature.get("properties")
+        if not isinstance(props, dict) or not any(
+            isinstance(value, dict) and value.get("value") is not None
+            for value in props.values()
+        ):
+            return False
+        timestamp = feature.get("timestamp")
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            return False
+        try:
+            # Viessmann sends an ISO8601 timestamp, generally ending in Z.
+            measured_at = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+            if measured_at.tzinfo is None:
+                return False
+            age = now_epoch - measured_at.timestamp()
+            return -300 <= age <= max_age_seconds
+        except (ValueError, OverflowError, TypeError):
+            return False
+
     def poll_and_publish(self):
         """Poll device status from Viessmann API and publish to MQTT."""
         if not self.vicare or not self.devices:
@@ -1543,7 +1641,19 @@ class VitoconnectDaemon:
                     }
                     self.publish(topic, val, force=is_heartbeat)
 
+            # Installation order may put an E3_TCU communication controller
+            # before the real heating device. Select a stable primary device
+            # for /device/* by type, without changing existing legacy topics.
+            primary_device_idx = min(
+                range(len(self.devices)),
+                key=lambda idx: (self._primary_device_priority(self.devices[idx]), idx),
+            )
+            primary_device_online_published = False
+            # Allow enough time for adaptive polling, but reject ancient cached
+            # telemetry. No extra API request is made for this online check.
+            telemetry_max_age = max(900, 3 * self.effective_poll_interval())
             for dev_idx, device in enumerate(self.devices):
+                has_fresh_telemetry = False
                 dev_type = getattr(device, "_device_type", "").lower()
                 is_gateway = "gateway" in dev_type or "vitoconnect" in dev_type or type(device).__name__ == "Gateway"
 
@@ -1564,14 +1674,12 @@ class VitoconnectDaemon:
                 if not model:
                     model = self.safe_get(device, "getModel", getattr(device, "device_model", "Unknown"))
                 
-                is_online = getattr(device, "_is_online", None)
-                if is_online is None:
-                    is_online = self.safe_get(device, "isOnline", True)
-                
+                # Do not publish online from stale _is_online here: the actual
+                # sensor timestamps are only known after the raw feature scan.
+                # Online topics are published at the end of this device's poll.
                 serial = self.safe_get(device, "getSerial", "")
 
                 record(f"{dev_prefix}/model", model, desc="Gerätemodell")
-                record(f"{dev_prefix}/online", "1" if is_online else "0", desc="Online Status")
                 if serial:
                     record(f"{dev_prefix}/serial", serial, desc="Seriennummer")
 
@@ -1900,6 +2008,12 @@ class VitoconnectDaemon:
                         raw_data = raw_cfg.get_raw_json()
                         feature_list = raw_data.get("data", []) if isinstance(raw_data, dict) else []
                         for f_item in feature_list:
+                            if not isinstance(f_item, dict):
+                                continue
+                            if not has_fresh_telemetry and self._has_fresh_device_telemetry(
+                                f_item, now, telemetry_max_age
+                            ):
+                                has_fresh_telemetry = True
                             f_name = f_item.get("feature", "")
                             if not f_name:
                                 continue
@@ -2030,6 +2144,64 @@ class VitoconnectDaemon:
 
                     except Exception as ex:
                         logger.debug(f"Dynamic feature scanning skipped for {dev_prefix}: {ex}")
+
+                # Device status from the initial installations response is a
+                # snapshot, and may be false even with current sensor telemetry.
+                # Keep the API-reported state visible for diagnostics.
+                raw_cfg = getattr(device, "_raw_config", device)
+                api_raw_status = getattr(raw_cfg, "status", None)
+                api_online = self._normalize_device_online_status(api_raw_status)
+                if api_online is None:
+                    api_online = getattr(device, "_is_online", None)
+                # Positive evidence from fresh sensor timestamps can compensate
+                # for Viessmann's documented incorrect Offline metadata.
+                # An API call succeeding by itself is NOT proof of device online.
+                if is_gateway:
+                    effective_online = api_online is True
+                    online_source = "viessmann_status" if api_online is not None else "unknown"
+                else:
+                    effective_online = (api_online is True) or has_fresh_telemetry
+                    online_source = (
+                        "fresh_telemetry" if has_fresh_telemetry and api_online is not True
+                        else "viessmann_status" if api_online is not None else "unknown"
+                    )
+                record(f"{dev_prefix}/online", "1" if effective_online else "0",
+                       desc="Online Status (API oder aktuelle Gerätetelemetrie)")
+
+                if dev_idx == primary_device_idx and not is_gateway:
+                    # Stable generic alias for the preferred physical device,
+                    # including numbered multi-device mode. Do not select an
+                    # E3_TCU just because it happened to appear first.
+                    alias = f"{self.base_topic}/device"
+                    record(f"{alias}/online", "1" if effective_online else "0",
+                           desc="Hauptgerät: Online (API oder aktuelle Telemetrie)")
+                    record(f"{alias}/model", model,
+                           desc="Hauptgerät: ausgewähltes Gerätemodell")
+                    record(f"{alias}/api_status",
+                           str(api_raw_status) if api_raw_status is not None else "unknown",
+                           desc="Hauptgerät: ursprünglicher API-Gerätestatus")
+                    record(f"{alias}/online_source", online_source,
+                           desc="Hauptgerät: Quelle für Online-Erkennung")
+                    primary_device_online_published = True
+                    diagnosis = (str(model), api_raw_status, effective_online, online_source)
+                    if self._device_online_diagnostics.get(alias) != diagnosis:
+                        self._device_online_diagnostics[alias] = diagnosis
+                        if api_online is False and has_fresh_telemetry:
+                            logger.warning(
+                                "Viessmann reports %s as offline, but recent device telemetry "
+                                "is available; device/online=1 (source=fresh_telemetry)", model,
+                            )
+                        else:
+                            logger.info(
+                                "Primary device %s: API status=%r, online=%s, source=%s",
+                                model, api_raw_status, int(effective_online), online_source,
+                            )
+
+            if not primary_device_online_published:
+                logger.warning(
+                    "No primary non-gateway device available for %s/device/online",
+                    self.base_topic,
+                )
 
             # Show local polling configuration beside the API-quota counters
             # in Status & Live Data. The setting still uses Cron.interval;
