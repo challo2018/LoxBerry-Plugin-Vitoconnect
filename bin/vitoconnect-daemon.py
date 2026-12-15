@@ -287,6 +287,16 @@ class VitoconnectDaemon:
         self.daemon_heartbeat_interval = 60  # seconds
         self._daemon_heartbeat_stop = threading.Event()
         self._daemon_heartbeat_thread = None
+        # MQTT-triggered self-restart is handled by the main thread (not the
+        # paho-mqtt callback thread) so the network loop can shut down cleanly.
+        self._mqtt_restart_requested = threading.Event()
+        self._mqtt_restart_cooldown = 120  # seconds, persists across os.execv()
+        try:
+            self._last_mqtt_restart_at = float(
+                os.environ.get("VITOCONNECT_LAST_MQTT_RESTART_AT", "0")
+            )
+        except (ValueError, TypeError):
+            self._last_mqtt_restart_at = 0.0
         self.current_loglevel = None
         self.rate_limit_until = 0
         self.consecutive_invalid_data = 0
@@ -296,6 +306,8 @@ class VitoconnectDaemon:
         # Updated during normal feature polling; does not create extra API requests.
         self._schedule_constraints = {}
         self._last_schedule_write = {}
+        # Avoid repeating the same API-vs-telemetry diagnostic on every poll.
+        self._device_online_diagnostics = {}
 
     def apply_poll_interval(self):
         """Apply the same interval representation used by the existing web UI."""
@@ -714,7 +726,10 @@ class VitoconnectDaemon:
             for d in raw_devices:
                 dev_model = getattr(d, "device_model", getattr(d, "getModel", lambda: "Unknown")())
                 dev_type = getattr(d, "device_type", getattr(d, "getDeviceType", lambda: "")())
-                is_online = getattr(d, "status", "") == "Online" if hasattr(d, "status") else True
+                # Installation metadata is a snapshot and can be incorrectly
+                # "Offline" even while the API returns fresh heating telemetry.
+                api_status = getattr(d, "status", None)
+                is_online = self._normalize_device_online_status(api_status)
                 if hasattr(d, "asAutoDetectDevice"):
                     try:
                         typed_dev = d.asAutoDetectDevice()
@@ -724,7 +739,10 @@ class VitoconnectDaemon:
                         setattr(typed_dev, "_is_online", is_online)
                         setattr(typed_dev, "_raw_config", d)
                         self.devices.append(typed_dev)
-                        logger.info(f"Initialized device: {dev_model} ({dev_type}) -> {type(typed_dev).__name__}")
+                        logger.info(
+                            "Initialized device: %s (%s) -> %s; API status=%r, online=%s",
+                            dev_model, dev_type, type(typed_dev).__name__, api_status, is_online,
+                        )
                     except Exception as ex:
                         logger.warning(f"Could not auto-detect typed device for {dev_model}: {ex}. Using raw device.")
                         self.devices.append(d)
@@ -732,6 +750,7 @@ class VitoconnectDaemon:
                     self.devices.append(d)
 
             logger.info(f"Connected to Viessmann API. Found {len(self.devices)} device(s).")
+            self.publish_heating_target_status(force=True)
             return True
         except PyViCareRateLimitError:
             logger.error("Viessmann API rate limit reached! Pausing requests.")
@@ -768,14 +787,20 @@ class VitoconnectDaemon:
             logger.info("MQTT is disabled in configuration.")
             return True
 
-        # Stop and cleanly disconnect any existing MQTT client before reconnecting
+        # Send MQTT DISCONNECT *while the network loop is still running*.
+        # Stopping the loop first can leave an orphaned broker connection whose
+        # Last Will later overwrites a fresh retained 'online' with 'offline'.
         if self.mqtt_client:
-            try:
-                self.mqtt_client.loop_stop()
-                self.mqtt_client.disconnect()
-            except Exception:
-                pass
+            old_client = self.mqtt_client
             self.mqtt_client = None
+            try:
+                old_client.disconnect()
+            except Exception as exc:
+                logger.debug("Disconnecting previous MQTT client failed: %s", exc)
+            try:
+                old_client.loop_stop()
+            except Exception as exc:
+                logger.debug("Stopping previous MQTT network loop failed: %s", exc)
 
         client_id = f"loxberry_vitoconnect_{os.getpid()}"
 
@@ -800,11 +825,11 @@ class VitoconnectDaemon:
         else:
             logger.info("MQTT connecting without authentication (anonymous)")
 
-        # Broker sends this retained offline state if the connection ends
-        # without an MQTT DISCONNECT (crash, lost network, killed process).
-        # Must be configured BEFORE connect().
+        # The canonical daemon status is covered by the broker's Last Will.
+        # On an unexpected disconnect it becomes retained "offline" automatically.
+        # Configure the Will BEFORE connecting (MQTT allows only one Will topic).
         self.mqtt_client.will_set(
-            f"{self.base_topic}/status", payload="offline", qos=1, retain=True
+            f"{self.base_topic}/daemon/status", payload="offline", qos=1, retain=True
         )
 
         self.mqtt_client.on_connect = self._on_mqtt_connect
@@ -832,9 +857,14 @@ class VitoconnectDaemon:
             logger.info(f"Subscribed to command topics: {set_topic} and poll interval get")
             # Publish retained online status at QoS 1; match the Last Will topic.
             self._publish_daemon_status(client, "online")
+            # After os.execv(), confirm that a requested MQTT restart succeeded.
+            # This is deliberately separate from the retained connection status.
+            if os.environ.pop("VITOCONNECT_MQTT_RESTART_PENDING", None) == "1":
+                self._publish_mqtt_restart_result(client, "restarted")
             # Immediate heartbeat on every successful MQTT (re)connect.
             self.publish_daemon_heartbeat(force=True)
             self.publish_poll_interval_status(force=True)
+            self.publish_heating_target_status(force=True)
             # Clear retained values from previous versions so old effective
             # interval topics do not persist in the broker or Loxone MQTT tree.
             for branch in ("quota", "config"):
@@ -861,19 +891,61 @@ class VitoconnectDaemon:
                     pass
 
     def _publish_daemon_status(self, client, status: str, wait: bool = False):
-        """Publish retained daemon connection status (QoS 1 for reliable shutdown)."""
-        topic = f"{self.base_topic}/status"
+        """Publish retained daemon status and the backward-compatible /status alias.
+
+        MQTT Last Will protects the canonical /daemon/status topic on unexpected
+        disconnects. The legacy /status alias is updated on connection and clean
+        shutdown only; after a crash it can retain the old "online" value.
+        Migrate monitoring to /daemon/status plus /daemon/heartbeat.
+        """
+        for suffix in ("daemon/status", "status"):
+            topic = f"{self.base_topic}/{suffix}"
+            try:
+                info = client.publish(topic, status, qos=1, retain=True)
+                if info.rc != mqtt.MQTT_ERR_SUCCESS:
+                    logger.warning("MQTT status publish to %s returned rc=%s", topic, info.rc)
+                    continue
+                self.last_published[topic] = status
+                if wait:
+                    # Confirm each offline message before stopping the network loop.
+                    info.wait_for_publish(timeout=3)
+            except Exception as exc:
+                logger.warning("Could not publish MQTT daemon status %s to %s: %s", status, topic, exc)
+
+    def _publish_mqtt_restart_result(self, client, result: str):
+        """Publish a non-retained acknowledgement on the restart result topic."""
         try:
-            info = client.publish(topic, status, qos=1, retain=True)
-            if info.rc != mqtt.MQTT_ERR_SUCCESS:
-                logger.warning("MQTT status publish returned rc=%s", info.rc)
-                return
-            self.last_published[topic] = status
-            if wait:
-                # Graceful shutdown must deliver offline before loop_stop().
-                info.wait_for_publish(timeout=3)
+            client.publish(
+                f"{self.base_topic}/daemon/restart_result",
+                result, qos=1, retain=False,
+            )
         except Exception as exc:
-            logger.warning("Could not publish MQTT daemon status %s: %s", status, exc)
+            logger.warning("Could not publish MQTT restart result %s: %s", result, exc)
+
+    def _request_mqtt_restart(self, client, msg, payload: str):
+        """Accept only deliberate, fresh restart commands from the MQTT broker."""
+        if getattr(msg, "retain", False):
+            logger.warning("Ignoring retained MQTT daemon restart command")
+            self._publish_mqtt_restart_result(client, "ignored_retained")
+            return
+        if payload not in ("1", "restart"):
+            logger.warning("Ignoring invalid MQTT daemon restart payload: %r", payload)
+            self._publish_mqtt_restart_result(client, "invalid_payload")
+            return
+        if self._mqtt_restart_requested.is_set():
+            logger.info("MQTT daemon restart already pending; ignoring duplicate")
+            self._publish_mqtt_restart_result(client, "already_pending")
+            return
+        remaining = self._mqtt_restart_cooldown - (
+            time.time() - self._last_mqtt_restart_at
+        )
+        if remaining > 0:
+            logger.warning("MQTT daemon restart rejected by cooldown (%.0fs left)", remaining)
+            self._publish_mqtt_restart_result(client, "cooldown")
+            return
+        logger.warning("MQTT daemon restart requested; main loop will restart process")
+        self._mqtt_restart_requested.set()
+        self._publish_mqtt_restart_result(client, "accepted")
 
     def publish_daemon_heartbeat(self, force: bool = False):
         """Publish a changing Unix timestamp independently of the Viessmann API."""
@@ -881,8 +953,12 @@ class VitoconnectDaemon:
         if client is None:
             return
         try:
-            if not force and not client.is_connected():
+            if not client.is_connected():
                 return
+            if not force:
+                # Self-heal a stale retained 'offline' left by a previous MQTT
+                # session. This does not make the API or device appear online.
+                self._publish_daemon_status(client, "online")
             self.publish(
                 f"{self.base_topic}/daemon/heartbeat",
                 int(time.time()), retain=True, force=True,
@@ -928,6 +1004,12 @@ class VitoconnectDaemon:
 
             if topic == f"{self.base_topic}/poll":
                 self.force_poll = True
+                return
+
+            # Service management is local. Never route restart to the Viessmann
+            # API; it would be interpreted as a heating feature command.
+            if topic == f"{self.base_topic}/set/daemon/restart":
+                self._request_mqtt_restart(client, msg, payload)
                 return
 
             # Polling interval is a local daemon setting, not a Viessmann API
@@ -1101,54 +1183,201 @@ class VitoconnectDaemon:
             raise ValueError("schedule has no time periods; refusing potentially destructive empty update")
         return {"newSchedule": schedule}
 
+    @staticmethod
+    def _parse_one_time_charge_action(value, explicit_action=None):
+        """Normalize DHW one-time charge input; never treat typos as 'stop'.
+
+        Supports the legacy start/stop/1/0 payloads and Viessmann's
+        activate/deactivate feature action suffixes.
+        """
+        if isinstance(value, dict):
+            if not value and explicit_action in ("activate", "deactivate"):
+                return explicit_action  # Empty API payload for explicit /activate or /deactivate.
+            if set(value) != {"active"}:
+                raise ValueError("oneTimeCharge JSON must contain only 'active'")
+            value = value["active"]
+        if isinstance(value, bool):
+            text = "1" if value else "0"
+        elif isinstance(value, (int, float)) and value in (0, 1):
+            text = str(int(value))
+        else:
+            text = str(value).strip().lower()
+
+        on_values = ("1", "start", "true", "on", "activate")
+        off_values = ("0", "stop", "false", "off", "deactivate")
+        if explicit_action in ("activate", "deactivate") and text in ("", "{}"):
+            return explicit_action
+        if text in on_values:
+            action = "activate"
+        elif text in off_values:
+            action = "deactivate"
+        else:
+            raise ValueError(
+                "Invalid DHW oneTimeCharge value; expected 1/start/on/true or 0/stop/off/false"
+            )
+        if explicit_action in ("activate", "deactivate") and action != explicit_action:
+            raise ValueError("DHW oneTimeCharge topic action conflicts with the payload")
+        return action
+
+    def _publish_one_time_charge_result(self, ok, action, detail):
+        """Report API dispatch outcome; not a confirmation of physical DHW heating."""
+        result = {
+            "ok": bool(ok),
+            "action": action,
+            "detail": detail,
+            "timestamp": datetime.now().isoformat(),
+        }
+        self.publish(
+            f"{self.base_topic}/commands/dhw/one_time_charge/result",
+            json.dumps(result, ensure_ascii=False), force=True,
+        )
+
+    def _execute_one_time_charge(self, device, value, explicit_action=None):
+        """Perform the correct PyViCare 'activate'/'deactivate' action."""
+        action = None
+        try:
+            if isinstance(value, str):
+                try:
+                    decoded = json.loads(value)
+                except (ValueError, TypeError):
+                    decoded = value
+            else:
+                decoded = value
+            action = self._parse_one_time_charge_action(decoded, explicit_action)
+            logger.info("DHW one-time charge: sending %s action to Viessmann API", action)
+            raw_cfg = getattr(device, "_raw_config", None)
+            if action == "activate":
+                methods = ("activateOneTimeCharge", "activateDomesticHotWaterOneTimeCharge")
+            else:
+                methods = ("deactivateOneTimeCharge", "deactivateDomesticHotWaterOneTimeCharge")
+
+            for name in methods:
+                method = getattr(device, name, None)
+                if callable(method):
+                    method()
+                    break
+            else:
+                if raw_cfg is None or not hasattr(raw_cfg, "service"):
+                    raise AttributeError("Device has no DHW one-time charge API action")
+                raw_cfg.service.setProperty(
+                    raw_cfg.accessor, "heating.dhw.oneTimeCharge", action, {}
+                )
+            self.quota.record_call()
+            self.force_poll = True
+            self._publish_one_time_charge_result(True, action, "api_command_completed")
+            logger.info("DHW one-time charge %s API call completed; checking state on next poll", action)
+        except Exception as exc:
+            self._publish_one_time_charge_result(False, action, f"{type(exc).__name__}: {exc}")
+            raise
+
     def handle_command(self, subtopic: str, value: str):
         """Execute command via PyViCare with full error shielding."""
         try:
+            # Always report unavailable-device/cooldown errors for DHW commands,
+            # instead of silently ignoring them without an MQTT result.
+            is_one_time_charge = "oneTimeCharge" in subtopic or "one_time_charge" in subtopic
             if not self.devices:
                 logger.warning("No active device to handle command.")
+                if is_one_time_charge:
+                    self._publish_one_time_charge_result(False, None, "no_active_device")
                 return
 
             if getattr(self, "rate_limit_until", 0) > time.time():
                 remaining = int(self.rate_limit_until - time.time())
                 logger.warning(f"Viessmann API rate limit cooldown active ({remaining}s remaining). Command '{subtopic}' rejected.")
+                if is_one_time_charge:
+                    self._publish_one_time_charge_result(False, None, f"api_rate_limit_cooldown_{remaining}s")
                 return
 
             parts = [p for p in subtopic.strip("/").split("/") if p]
             if not parts:
                 return
 
-            # Check if a specific device is targeted: e.g. device_0/... or device/0/...
-            target_device = None
+            # Device indices are discovery-order dependent. A previous run's
+            # device_1 referred to a Zigbee endpoint, NOT to the Vitocal.
+            explicit_idx = None
             if parts[0].startswith("device_"):
-                try:
-                    dev_idx = int(parts[0].split("_")[1])
-                    if dev_idx < len(self.devices):
-                        target_device = self.devices[dev_idx]
-                    parts = parts[1:]
-                except (ValueError, IndexError):
-                    pass
-            elif parts[0] == "device" and len(parts) > 1 and parts[1].isdigit():
-                dev_idx = int(parts[1])
-                if dev_idx < len(self.devices):
-                    target_device = self.devices[dev_idx]
+                match = re.fullmatch(r"device_(\d+)", parts[0])
+                if match is None:
+                    logger.warning("Invalid device target in command '%s'", subtopic)
+                    if is_one_time_charge:
+                        self._publish_one_time_charge_result(False, None, "invalid_device_prefix")
+                    return
+                explicit_idx = int(match.group(1))
+                parts = parts[1:]
+            elif parts[0] == "device":
+                if len(parts) < 2 or not parts[1].isdigit():
+                    logger.warning("Invalid device target in command '%s'", subtopic)
+                    if is_one_time_charge:
+                        self._publish_one_time_charge_result(False, None, "invalid_device_prefix")
+                    return
+                explicit_idx = int(parts[1])
                 parts = parts[2:]
+            if not parts:
+                logger.warning("Empty command after device prefix: '%s'", subtopic)
+                if is_one_time_charge:
+                    self._publish_one_time_charge_result(False, None, "empty_command")
+                return
 
-            # If no specific device is targeted, find the first heating/active device safely
-            if not target_device:
-                target_device = self.devices[0]
-                for d in self.devices:
-                    circs = self.safe_prop(d, "circuits", None)
-                    if (
-                        circs
-                        or hasattr(d, "setDomesticHotWaterTemperature")
-                        or hasattr(d, "activateOneTimeCharge")
-                        or hasattr(d, "setDomesticHotWaterTargetTemperature")
-                    ):
-                        target_device = d
+            heating_write = self._is_heating_command_parts(parts)
+            if explicit_idx is not None:
+                if explicit_idx >= len(self.devices):
+                    logger.error("Unknown device index %s for command '%s'", explicit_idx, subtopic)
+                    if is_one_time_charge:
+                        self._publish_one_time_charge_result(False, None, "invalid_device_index")
+                    return
+                target_index, target_device = explicit_idx, self.devices[explicit_idx]
+                if heating_write and not self._is_heating_write_target(target_device):
+                    model, dev_type, dev_id = self._heating_target_details(target_device)
+                    logger.error(
+                        "Heating write BLOCKED: device_%d is not the heating appliance "
+                        "(model=%s type=%s id=...%s); use the unprefixed /set/ topic",
+                        target_index, model, dev_type, dev_id[-6:] if dev_id else "?",
+                    )
+                    if is_one_time_charge:
+                        self._publish_one_time_charge_result(False, None, "invalid_heating_target")
+                    return
+            elif heating_write:
+                target_index, target_device = self._select_primary_heating_write_target()
+                if target_device is None:
+                    logger.error("Heating write BLOCKED: no valid heating device for '%s'", subtopic)
+                    if is_one_time_charge:
+                        self._publish_one_time_charge_result(False, None, "no_heating_target")
+                    return
+            else:
+                # Preserve the legacy default for non-heating features.
+                target_index, target_device = 0, self.devices[0]
+                for i, candidate in enumerate(self.devices):
+                    if (self.safe_prop(candidate, "circuits", None)
+                            or hasattr(candidate, "setDomesticHotWaterTemperature")
+                            or hasattr(candidate, "activateOneTimeCharge")
+                            or hasattr(candidate, "setDomesticHotWaterTargetTemperature")):
+                        target_index, target_device = i, candidate
                         break
 
+            if heating_write:
+                model, dev_type, dev_id = self._heating_target_details(target_device)
+                logger.info(
+                    "Heating write target: device_%d model=%s type=%s id=...%s command=%s",
+                    target_index, model, dev_type, dev_id[-6:] if dev_id else "?", subtopic,
+                )
             device = target_device
             sub = "/".join(parts)
+
+            # Support both legacy DHW MQTT commands and Viessmann feature paths
+            # used by HTTP-to-MQTT bridges. Never route oneTimeCharge to setMode.
+            onetime_path = sub.replace(".", "/")
+            onetime_match = re.fullmatch(
+                r"(?:features/)?heating/dhw/oneTimeCharge"
+                r"(?:/(active|setActive|activate|deactivate))?",
+                onetime_path,
+            )
+            if sub == "dhw/one_time_charge" or onetime_match:
+                explicit_action = (onetime_match.group(1) if onetime_match else None)
+                if explicit_action not in ("activate", "deactivate"):
+                    explicit_action = None
+                self._execute_one_time_charge(device, value, explicit_action)
+                return
             
             # e.g. circuit_0/normal_temperature or circuit/0/normal_temperature
             if "circuit" in parts[0] or (len(parts) > 1 and parts[0] == "circuit"):
@@ -1185,8 +1414,8 @@ class VitoconnectDaemon:
                     self.force_poll = True
                     return
 
-            # DHW Commands (simple topics like dhw/target_temperature or dhw/temperature or dhw/one_time_charge)
-            if sub in ("dhw/target_temperature", "dhw/temperature", "dhw/one_time_charge"):
+            # DHW temperature commands; one-time-charge is handled above.
+            if sub in ("dhw/target_temperature", "dhw/temperature"):
                 raw_cfg = getattr(device, "_raw_config", None)
                 if sub in ("dhw/target_temperature", "dhw/temperature"):
                     temp = self._numeric_or_zero(value, subtopic, allow_empty_zero=False)
@@ -1202,31 +1431,6 @@ class VitoconnectDaemon:
                     self.quota.record_call()
                     self.force_poll = True
                     return
-                elif "one_time_charge" in sub:
-                    if value.lower() in ["1", "start", "true", "on"]:
-                        logger.info("Activating DHW one-time charge")
-                        if hasattr(device, "activateOneTimeCharge"):
-                            device.activateOneTimeCharge()
-                        elif hasattr(device, "activateDomesticHotWaterOneTimeCharge"):
-                            device.activateDomesticHotWaterOneTimeCharge()
-                        elif raw_cfg and hasattr(raw_cfg, "service"):
-                            raw_cfg.service.setProperty(raw_cfg.accessor, "heating.dhw.oneTimeCharge", "activate", {})
-                        else:
-                            raise AttributeError(f"'{type(device).__name__}' object has no attribute 'activateOneTimeCharge'")
-                    else:
-                        logger.info("Deactivating DHW one-time charge")
-                        if hasattr(device, "deactivateOneTimeCharge"):
-                            device.deactivateOneTimeCharge()
-                        elif hasattr(device, "deactivateDomesticHotWaterOneTimeCharge"):
-                            device.deactivateDomesticHotWaterOneTimeCharge()
-                        elif raw_cfg and hasattr(raw_cfg, "service"):
-                            raw_cfg.service.setProperty(raw_cfg.accessor, "heating.dhw.oneTimeCharge", "deactivate", {})
-                        else:
-                            raise AttributeError(f"'{type(device).__name__}' object has no attribute 'deactivateOneTimeCharge'")
-                    self.quota.record_call()
-                    self.force_poll = True
-                    return
-
             # Generic Feature Commands: e.g. features/heating/... or heating/dhw/pumps/circulation/schedule
             feat_sub = sub
             if "features/" in feat_sub:
@@ -1501,6 +1705,186 @@ class VitoconnectDaemon:
             pass
         return default_range
 
+    _HEATING_MODEL_KEYWORDS = (
+        "vitocal", "vitodens", "vitocrossal", "vitoladens", "vitopend",
+        "vitovalor", "vitoligno", "vscot", "scotho", "cu401", "e3_vito",
+    )
+    _HEATING_TYPES = (
+        "heating", "boiler", "heatpump", "hybrid", "gazboiler", "oilboiler", "pellet",
+    )
+    _HEATING_CLASS_NAMES = (
+        "HeatPump", "GazBoiler", "OilBoiler", "PelletBurner", "Hybrid", "HeatingDevice",
+    )
+
+    @staticmethod
+    def _heating_target_details(device):
+        """Return the model, type and *actual API device ID* used by PyViCare.
+
+        A PyViCare asAutoDetectDevice() result can expose heating methods even
+        when its accessor targets an unrelated Zigbee controller. Therefore
+        heating-method presence is not an adequate routing check.
+        """
+        raw = getattr(device, "_raw_config", None) or device
+        model = str(getattr(device, "_device_model", None)
+                    or getattr(raw, "device_model", "") or "").strip()
+        dev_type = str(getattr(device, "_device_type", None)
+                       or getattr(raw, "device_type", "") or "").strip().casefold()
+        accessor = getattr(raw, "accessor", None) or getattr(device, "accessor", None)
+        dev_id = ""
+        get_id_fn = getattr(raw, "getId", None)
+        for candidate_val in (
+            getattr(accessor, "device_id", None),
+            getattr(accessor, "id", None),
+            getattr(raw, "device_id", None),
+            getattr(raw, "id", None),
+            get_id_fn() if callable(get_id_fn) else None,
+            getattr(device, "device_id", None),
+            getattr(device, "id", None),
+        ):
+            if candidate_val is not None:
+                s = str(candidate_val).strip()
+                if s != "":
+                    dev_id = s
+                    break
+        return model, dev_type, dev_id
+
+    @classmethod
+    def _is_heating_write_target(cls, device):
+        """Fail closed for Zigbee, TCU and unidentifiable API write targets."""
+        model, dev_type, dev_id = cls._heating_target_details(device)
+        model_lower = model.casefold()
+        dev_id_lower = dev_id.casefold()
+        # Reject Zigbee, TCU, gateway and non-heating auxiliary devices.
+        if dev_id_lower.startswith("zigbee-"):
+            return False
+        if ("zigbee" in dev_type or "zigbee" in model_lower
+                or dev_type in ("tcu", "gateway", "vitoconnect", "systemcontroller",
+                                "roomcontrol", "ventilation", "electricitystorage", "repeater")
+                or "tcu" in model_lower or "gateway" in model_lower):
+            return False
+        is_heating_appliance = (
+            dev_type in cls._HEATING_TYPES
+            or any(k in model_lower for k in cls._HEATING_MODEL_KEYWORDS)
+            or type(device).__name__ in cls._HEATING_CLASS_NAMES
+        )
+        if not dev_id:
+            return is_heating_appliance and bool(model_lower or dev_type)
+        return is_heating_appliance
+
+    def _select_primary_heating_write_target(self):
+        """Select physical heater without relying on discovery/device ordering."""
+        candidates = [
+            (i, device, self._heating_target_details(device))
+            for i, device in enumerate(self.devices)
+            if self._is_heating_write_target(device)
+        ]
+        if not candidates:
+            return None, None
+        candidates.sort(key=lambda item: (
+            0 if item[2][1] in ("heating", "boiler", "heatpump", "hybrid") else 1,
+            0 if any(k in item[2][0].casefold() for k in self._HEATING_MODEL_KEYWORDS) else 1,
+            item[0],
+        ))
+        return candidates[0][0], candidates[0][1]
+
+    @staticmethod
+    def _is_heating_command_parts(parts):
+        """Apply strict heater-only checks to heating/DHW commands, not others."""
+        sub = "/".join(parts).replace(".", "/").casefold()
+        return sub.startswith(("heating/", "features/heating/", "dhw/", "circuit_", "circuit/"))
+
+    def publish_heating_target_status(self, force=False):
+        """Expose the selected write TARGET, not Viessmann write availability.
+
+        Publish retained model and local index as a diagnostic only; API write
+        readiness is not implied by choosing a valid heating device.
+        """
+        idx, device = self._select_primary_heating_write_target()
+        model = self._heating_target_details(device)[0] if device is not None else "unavailable"
+        self.publish(f"{self.base_topic}/api/target_model", model, retain=True, force=force)
+        self.publish(f"{self.base_topic}/api/target_device_index",
+                     idx if idx is not None else -1, retain=True, force=force)
+
+    @classmethod
+    def _primary_device_priority(cls, device) -> int:
+        """Prefer the actual heating device to TCU/communication controllers.
+
+        Viessmann does not guarantee installation-device ordering; a TCU may
+        appear before the boiler/heat pump. This ranking affects ONLY the
+        generic /device/* alias, not numbered or existing per-device topics.
+        """
+        dev_type = str(getattr(device, "_device_type", getattr(device, "device_type", "")) or "").casefold()
+        model = str(getattr(device, "_device_model", getattr(device, "device_model", "")) or "").casefold()
+        if dev_type in cls._HEATING_TYPES or any(k in model for k in cls._HEATING_MODEL_KEYWORDS):
+            return 0
+        if dev_type in ("ventilation", "electricitystorage", "roomcontrol", "watersoftener"):
+            return 1
+        if dev_type in ("tcu", "vitoconnect", "systemcontroller", "gateway"):
+            return 4
+        if "tcu" in model or "gateway" in model:
+            return 4
+        return 2
+
+    @staticmethod
+    def _normalize_device_online_status(value):
+        """Normalize Viessmann installation-device status without assuming unknown = online.
+
+        The API normally returns 'Online'/'Offline', but other spellings and
+        missing values are possible. Return None if the status is unknown.
+        """
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().casefold()
+            if normalized in ("online", "connected", "true", "1"):
+                return True
+            if normalized in ("offline", "disconnected", "false", "0"):
+                return False
+        return None
+
+    @staticmethod
+    def _has_fresh_device_telemetry(feature, now_epoch: float, max_age_seconds: int) -> bool:
+        """Identify a recently updated sensor value from ALREADY fetched feature data.
+
+        The installation's Online/Offline flag can be wrong or stale. A fresh
+        feature timestamp from a real sensor is independent positive evidence,
+        but an old timestamp must never be treated as proof of availability.
+        Does not trigger any additional Viessmann API requests.
+        """
+        if not isinstance(feature, dict):
+            return False
+        name = feature.get("feature", "")
+        if not isinstance(name, str):
+            return False
+        name_lower = name.lower()
+        if not (name_lower.startswith(("heating.", "ventilation.", "electricity."))
+                and any(part in name_lower for part in (
+                    "sensor", "temperature", "pressure", "compressor", "power",
+                ))):
+            return False
+        if feature.get("isEnabled") is False or feature.get("isReady") is False:
+            return False
+        props = feature.get("properties")
+        if not isinstance(props, dict) or not any(
+            isinstance(value, dict) and value.get("value") is not None
+            for value in props.values()
+        ):
+            return False
+        timestamp = feature.get("timestamp")
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            return False
+        try:
+            # Viessmann sends an ISO8601 timestamp, generally ending in Z.
+            measured_at = datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+            if measured_at.tzinfo is None:
+                return False
+            age = now_epoch - measured_at.timestamp()
+            return -300 <= age <= max_age_seconds
+        except (ValueError, OverflowError, TypeError):
+            return False
+
     def poll_and_publish(self):
         """Poll device status from Viessmann API and publish to MQTT."""
         if not self.vicare or not self.devices:
@@ -1543,9 +1927,34 @@ class VitoconnectDaemon:
                     }
                     self.publish(topic, val, force=is_heartbeat)
 
+            # Installation order may put an E3_TCU communication controller
+            # before the real heating device. Select a stable primary device
+            # for /device/* by type, without changing existing legacy topics.
+            primary_device_idx = min(
+                range(len(self.devices)),
+                key=lambda idx: (self._primary_device_priority(self.devices[idx]), idx),
+            )
+            primary_device_online_published = False
+            # Allow enough time for adaptive polling, but reject ancient cached
+            # telemetry. No extra API request is made for this online check.
+            telemetry_max_age = max(900, 3 * self.effective_poll_interval())
             for dev_idx, device in enumerate(self.devices):
+                has_fresh_telemetry = False
                 dev_type = getattr(device, "_device_type", "").lower()
                 is_gateway = "gateway" in dev_type or "vitoconnect" in dev_type or type(device).__name__ == "Gateway"
+
+                # Without numbered device topics, the legacy root namespace
+                # belongs exclusively to the primary heating device. Otherwise
+                # Zigbee/room controllers overwrite vitoconnect/model, /online,
+                # /errors/count and similarly named readings on every poll.
+                # To publish *all* devices independently, enable the existing
+                # MQTT.include_device_topic setting instead.
+                if not include_device_topic and not is_gateway and dev_idx != primary_device_idx:
+                    logger.debug(
+                        "Skipping non-primary device_%d (%s) in unnumbered MQTT mode",
+                        dev_idx, getattr(device, "_device_model", type(device).__name__),
+                    )
+                    continue
 
                 if include_device_topic:
                     dev_prefix = f"{self.base_topic}/device_{dev_idx}"
@@ -1564,14 +1973,12 @@ class VitoconnectDaemon:
                 if not model:
                     model = self.safe_get(device, "getModel", getattr(device, "device_model", "Unknown"))
                 
-                is_online = getattr(device, "_is_online", None)
-                if is_online is None:
-                    is_online = self.safe_get(device, "isOnline", True)
-                
+                # Do not publish online from stale _is_online here: the actual
+                # sensor timestamps are only known after the raw feature scan.
+                # Online topics are published at the end of this device's poll.
                 serial = self.safe_get(device, "getSerial", "")
 
                 record(f"{dev_prefix}/model", model, desc="Gerätemodell")
-                record(f"{dev_prefix}/online", "1" if is_online else "0", desc="Online Status")
                 if serial:
                     record(f"{dev_prefix}/serial", serial, desc="Seriennummer")
 
@@ -1900,6 +2307,12 @@ class VitoconnectDaemon:
                         raw_data = raw_cfg.get_raw_json()
                         feature_list = raw_data.get("data", []) if isinstance(raw_data, dict) else []
                         for f_item in feature_list:
+                            if not isinstance(f_item, dict):
+                                continue
+                            if not has_fresh_telemetry and self._has_fresh_device_telemetry(
+                                f_item, now, telemetry_max_age
+                            ):
+                                has_fresh_telemetry = True
                             f_name = f_item.get("feature", "")
                             if not f_name:
                                 continue
@@ -2031,6 +2444,64 @@ class VitoconnectDaemon:
                     except Exception as ex:
                         logger.debug(f"Dynamic feature scanning skipped for {dev_prefix}: {ex}")
 
+                # Device status from the initial installations response is a
+                # snapshot, and may be false even with current sensor telemetry.
+                # Keep the API-reported state visible for diagnostics.
+                raw_cfg = getattr(device, "_raw_config", device)
+                api_raw_status = getattr(raw_cfg, "status", None)
+                api_online = self._normalize_device_online_status(api_raw_status)
+                if api_online is None:
+                    api_online = getattr(device, "_is_online", None)
+                # Positive evidence from fresh sensor timestamps can compensate
+                # for Viessmann's documented incorrect Offline metadata.
+                # An API call succeeding by itself is NOT proof of device online.
+                if is_gateway:
+                    effective_online = api_online is True
+                    online_source = "viessmann_status" if api_online is not None else "unknown"
+                else:
+                    effective_online = (api_online is True) or has_fresh_telemetry
+                    online_source = (
+                        "fresh_telemetry" if has_fresh_telemetry and api_online is not True
+                        else "viessmann_status" if api_online is not None else "unknown"
+                    )
+                record(f"{dev_prefix}/online", "1" if effective_online else "0",
+                       desc="Online Status (API oder aktuelle Gerätetelemetrie)")
+
+                if dev_idx == primary_device_idx and not is_gateway:
+                    # Stable generic alias for the preferred physical device,
+                    # including numbered multi-device mode. Do not select an
+                    # E3_TCU just because it happened to appear first.
+                    alias = f"{self.base_topic}/device"
+                    record(f"{alias}/online", "1" if effective_online else "0",
+                           desc="Hauptgerät: Online (API oder aktuelle Telemetrie)")
+                    record(f"{alias}/model", model,
+                           desc="Hauptgerät: ausgewähltes Gerätemodell")
+                    record(f"{alias}/api_status",
+                           str(api_raw_status) if api_raw_status is not None else "unknown",
+                           desc="Hauptgerät: ursprünglicher API-Gerätestatus")
+                    record(f"{alias}/online_source", online_source,
+                           desc="Hauptgerät: Quelle für Online-Erkennung")
+                    primary_device_online_published = True
+                    diagnosis = (str(model), api_raw_status, effective_online, online_source)
+                    if self._device_online_diagnostics.get(alias) != diagnosis:
+                        self._device_online_diagnostics[alias] = diagnosis
+                        if api_online is False and has_fresh_telemetry:
+                            logger.warning(
+                                "Viessmann reports %s as offline, but recent device telemetry "
+                                "is available; device/online=1 (source=fresh_telemetry)", model,
+                            )
+                        else:
+                            logger.info(
+                                "Primary device %s: API status=%r, online=%s, source=%s",
+                                model, api_raw_status, int(effective_online), online_source,
+                            )
+
+            if not primary_device_online_published:
+                logger.warning(
+                    "No primary non-gateway device available for %s/device/online",
+                    self.base_topic,
+                )
+
             # Show local polling configuration beside the API-quota counters
             # in Status & Live Data. The setting still uses Cron.interval;
             # config/* MQTT aliases remain available for existing clients.
@@ -2147,6 +2618,10 @@ class VitoconnectDaemon:
         self._last_cfg_mtime_ns = self.config_path.stat().st_mtime_ns if self.config_path.exists() else 0
 
         while self.running:
+            # MQTT messages arrive in paho's network thread. The actual restart
+            # belongs to the main thread to avoid interrupting its own callback.
+            if self._mqtt_restart_requested.is_set():
+                break
             now = time.time()
 
             # MQTT Watchdog: verify connection every 15s and reconnect if down
@@ -2221,7 +2696,11 @@ class VitoconnectDaemon:
 
             time.sleep(1)
 
-        logger.info("Vitoconnect daemon terminating.")
+        restarting = self._mqtt_restart_requested.is_set() and self.running
+        if restarting:
+            logger.info("Vitoconnect daemon restarting via MQTT command.")
+        else:
+            logger.info("Vitoconnect daemon terminating.")
         self.stop_daemon_heartbeat()
         self.quota.save(force=True)
         if self.mqtt_client:
@@ -2230,6 +2709,22 @@ class VitoconnectDaemon:
             self._publish_daemon_status(self.mqtt_client, "offline", wait=True)
             self.mqtt_client.disconnect()
             self.mqtt_client.loop_stop()
+
+        if restarting:
+            # execv() replaces the current process with a fresh Python daemon.
+            # PID and parent/supervisor are preserved, unlike spawning a second
+            # daemon from the MQTT callback or killing a random PID.
+            os.environ["VITOCONNECT_LAST_MQTT_RESTART_AT"] = str(time.time())
+            os.environ["VITOCONNECT_MQTT_RESTART_PENDING"] = "1"
+            argv = [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]
+            logger.info("Re-executing Vitoconnect daemon: %s", argv[:2])
+            try:
+                os.execv(sys.executable, argv)
+            except OSError as exc:
+                logger.critical("MQTT-triggered daemon restart failed: %s", exc)
+                # On failure, return a failure code so an external supervisor
+                # can distinguish it from a clean shutdown.
+                return 1
 
         if PID_FILE.exists():
             try:
@@ -2240,7 +2735,9 @@ class VitoconnectDaemon:
 
     def stop(self, *args):
         logger.info("Received termination signal.")
+        # External stop/termination always overrides a pending MQTT restart.
         self.running = False
+        self._mqtt_restart_requested.clear()
 
 
 def main():
