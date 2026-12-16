@@ -1807,15 +1807,14 @@ class VitoconnectDaemon:
 
     @classmethod
     def _primary_device_priority(cls, device) -> int:
-        """Prefer the actual heating device to TCU/communication controllers.
+        """Prefer actual heating appliances for /device/* and unnumbered MQTT topics.
 
-        Viessmann does not guarantee installation-device ordering; a TCU may
-        appear before the boiler/heat pump. This ranking affects ONLY the
-        generic /device/* alias, not numbered or existing per-device topics.
+        Reuse strict heating target detection: model substring "e3_vito" also
+        matches Zigbee Vitotrol controllers, which must not outrank a Vitocal.
         """
         dev_type = str(getattr(device, "_device_type", getattr(device, "device_type", "")) or "").casefold()
         model = str(getattr(device, "_device_model", getattr(device, "device_model", "")) or "").casefold()
-        if dev_type in cls._HEATING_TYPES or any(k in model for k in cls._HEATING_MODEL_KEYWORDS):
+        if cls._is_heating_write_target(device):
             return 0
         if dev_type in ("ventilation", "electricitystorage", "roomcontrol", "watersoftener"):
             return 1
